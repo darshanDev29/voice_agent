@@ -468,3 +468,127 @@ async def test_stop_requested_marks_call_declined(schema, make_store) -> None:
         await seed.value("SELECT status FROM call_tasks WHERE id = %s", task_id)
         == "completed"
     )
+
+
+# --- Dashboard sign-in (PostgresAuthStore) ----------------------------------------
+
+
+async def make_auth_store(make_store, **kwargs: Any):
+    from app.services.auth_store import PostgresAuthStore
+
+    db = await make_store()
+    store = PostgresAuthStore(db.pool, db.organization_id, **kwargs)
+    await store.initialize()
+    return store
+
+
+def identity(**overrides: Any):
+    from app.services.auth_store import SignInIdentity
+
+    values = {
+        "tenant_id": "tenant-1",
+        "object_id": "oid-1",
+        "email": "user@example.com",
+        "name": "Example User",
+        **overrides,
+    }
+    return SignInIdentity(**values)
+
+
+async def test_auth_signing_key_is_created_once_and_shared(schema, make_store) -> None:
+    _, seed = schema
+    await seed.org(ORG)
+    first = await make_auth_store(make_store)
+    second = await make_auth_store(make_store)  # e.g. after a restart
+
+    assert len(first.signing_key) == 32
+    assert second.signing_key == first.signing_key
+    assert await seed.value("SELECT count(*) FROM auth_keys") == 1
+
+
+async def test_auth_configured_signing_key_is_not_stored(schema, make_store) -> None:
+    _, seed = schema
+    await seed.org(ORG)
+    store = await make_auth_store(make_store, signing_key=b"k" * 32)
+
+    assert store.signing_key == b"k" * 32
+    assert await seed.value("SELECT count(*) FROM auth_keys") == 0
+
+
+async def test_sign_in_creates_then_updates_the_user(schema, make_store) -> None:
+    from app.services.auth_store import SIGN_IN_AUDIT_ACTION
+
+    _, seed = schema
+    await seed.org(ORG)
+    store = await make_auth_store(make_store)
+
+    first = await store.record_sign_in(identity())
+    second = await store.record_sign_in(
+        identity(name="Renamed User", email="new@example.com")
+    )
+
+    assert second["id"] == first["id"]
+    assert second == {
+        "id": first["id"],
+        "name": "Renamed User",
+        "email": "new@example.com",
+    }
+    rows = await seed.rows(
+        "SELECT organization_id, entra_tenant_id, entra_object_id, email, name, "
+        "is_active, last_login_at IS NOT NULL FROM users"
+    )
+    assert rows == [
+        (ORG, "tenant-1", "oid-1", "new@example.com", "Renamed User", True, True)
+    ]
+    audits = await seed.rows(
+        'SELECT actor, "action" FROM audit_logs WHERE organization_id = %s', ORG
+    )
+    assert audits == [
+        ("user@example.com", SIGN_IN_AUDIT_ACTION),
+        ("new@example.com", SIGN_IN_AUDIT_ACTION),
+    ]
+
+
+async def test_deactivated_user_cannot_sign_in(schema, make_store) -> None:
+    from app.services.auth_store import UserDisabledError
+
+    _, seed = schema
+    await seed.org(ORG)
+    store = await make_auth_store(make_store)
+    await store.record_sign_in(identity())
+    await seed.conn.execute("UPDATE users SET is_active = false")
+
+    with pytest.raises(UserDisabledError):
+        await store.record_sign_in(identity())
+
+
+async def test_revoked_tokens_and_rate_limits_persist(schema, make_store) -> None:
+    import time
+
+    _, seed = schema
+    await seed.org(ORG)
+    store = await make_auth_store(make_store)
+
+    expires = int(time.time()) + 600
+    assert await store.is_token_revoked("jti-1") is False
+    await store.revoke_token("jti-1", expires)
+    assert await store.is_token_revoked("jti-1") is True
+    await store.revoke_token("jti-old", int(time.time()) - 5)
+    assert await store.is_token_revoked("jti-old") is False
+
+    assert await store.consume_rate_limit("sso", "1.2.3.4", 2, 60) == 0
+    assert await store.consume_rate_limit("sso", "1.2.3.4", 2, 60) == 0
+    retry = await store.consume_rate_limit("sso", "1.2.3.4", 2, 60)
+    assert 1 <= retry <= 60
+    assert await store.consume_rate_limit("sso", "5.6.7.8", 2, 60) == 0
+
+    # A restarted backend sees the same state and clears expired rows.
+    restarted = await make_auth_store(make_store)
+    assert await restarted.is_token_revoked("jti-1") is True
+    assert await restarted.consume_rate_limit("sso", "1.2.3.4", 2, 60) > 0
+    assert (
+        await seed.value(
+            "SELECT count(*) FROM auth_revoked_tokens WHERE token_id = 'jti-old'"
+        )
+        == 0
+    )

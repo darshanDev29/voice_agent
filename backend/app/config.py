@@ -50,7 +50,8 @@ class Settings(BaseSettings):
     azure_redirect_uri: str = "http://localhost:3000/api/auth/microsoft/callback"
     # Where the browser lands after signing in (the Next.js frontend).
     app_base_url: str = "http://localhost:3000"
-    auth_database_path: Path = Path.home() / ".voice-agent" / "users.sqlite3"
+    # Optional fixed JWT signing key (32+ characters). By default the key is
+    # generated once and stored in PostgreSQL (auth_keys).
     auth_jwt_secret: SecretStr | None = None
 
     # --- Transcript storage (Azure Blob, M4) ------------------------------------

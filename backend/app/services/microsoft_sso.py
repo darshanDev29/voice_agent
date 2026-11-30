@@ -25,6 +25,8 @@ from urllib.parse import urlencode
 
 import aiohttp
 
+from app.services.auth_store import SignInIdentity
+
 AUTHORITY = "https://login.microsoftonline.com"
 SCOPES = "openid profile email"
 STATE_TTL_SECONDS = 10 * 60
@@ -164,8 +166,8 @@ async def exchange_code(config: SsoConfig, code: str, verifier: str) -> dict[str
     return body
 
 
-def user_from_id_token(id_token: Any, config: SsoConfig, nonce: str) -> dict[str, str]:
-    """Check the ID token's claims and return the dashboard user (id, name, email)."""
+def user_from_id_token(id_token: Any, config: SsoConfig, nonce: str) -> SignInIdentity:
+    """Check the ID token's claims and return who signed in."""
     if not isinstance(id_token, str) or id_token.count(".") != 2:
         raise SsoError("failed", "Microsoft sign-in did not return an ID token.")
     try:
@@ -199,4 +201,9 @@ def user_from_id_token(id_token: Any, config: SsoConfig, nonce: str) -> dict[str
     email = email.strip().casefold()
     name = claims.get("name")
     name = name.strip() if isinstance(name, str) and name.strip() else email
-    return {"id": f"entra:{object_id}", "name": name[:100], "email": email[:254]}
+    return SignInIdentity(
+        tenant_id=config.tenant_id.casefold(),
+        object_id=object_id[:64],
+        email=email[:254],
+        name=name[:255],
+    )

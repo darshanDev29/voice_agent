@@ -10,6 +10,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   cancelled: "Sign-in was cancelled. Choose your Microsoft account to continue.",
   expired: "Your sign-in attempt expired. Please try again.",
   unavailable: "Microsoft sign-in is unavailable right now. Please try again shortly.",
+  disabled: "Your access to this workspace has been turned off. Contact your administrator.",
   failed:
     "Microsoft sign-in failed. Use your organisation account, or contact your administrator.",
 };

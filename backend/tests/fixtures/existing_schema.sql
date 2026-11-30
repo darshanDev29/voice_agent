@@ -143,3 +143,43 @@ CREATE TABLE call_transcripts (
 	CONSTRAINT call_transcripts_pkey PRIMARY KEY (id),
 	CONSTRAINT call_transcripts_call_id_fkey FOREIGN KEY (call_id) REFERENCES calls(id) ON DELETE CASCADE
 );
+
+-- Dashboard sign-in (alembic revision b4d2e8f1a9c3).
+CREATE TABLE users (
+	organization_id uuid NOT NULL,
+	entra_tenant_id varchar(64) NOT NULL,
+	entra_object_id varchar(64) NOT NULL,
+	email varchar(254) NOT NULL,
+	"name" varchar(255) NOT NULL,
+	is_active bool DEFAULT true NOT NULL,
+	last_login_at timestamptz NULL,
+	id uuid NOT NULL,
+	created_at timestamptz DEFAULT now() NOT NULL,
+	updated_at timestamptz DEFAULT now() NOT NULL,
+	CONSTRAINT users_pkey PRIMARY KEY (id),
+	CONSTRAINT uq_users_entra_identity UNIQUE (organization_id, entra_tenant_id, entra_object_id),
+	CONSTRAINT users_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES organizations(id) ON DELETE CASCADE
+);
+CREATE INDEX ix_users_organization_id_email ON users USING btree (organization_id, email);
+
+CREATE TABLE auth_keys (
+	"name" varchar(64) NOT NULL,
+	value bytea NOT NULL,
+	created_at timestamptz DEFAULT now() NOT NULL,
+	CONSTRAINT auth_keys_pkey PRIMARY KEY (name)
+);
+
+CREATE TABLE auth_revoked_tokens (
+	token_id varchar(64) NOT NULL,
+	expires_at timestamptz NOT NULL,
+	CONSTRAINT auth_revoked_tokens_pkey PRIMARY KEY (token_id)
+);
+CREATE INDEX ix_auth_revoked_tokens_expires_at ON auth_revoked_tokens USING btree (expires_at);
+
+CREATE TABLE auth_rate_limits (
+	bucket_key varchar(64) NOT NULL,
+	attempts int4 NOT NULL,
+	expires_at timestamptz NOT NULL,
+	CONSTRAINT auth_rate_limits_pkey PRIMARY KEY (bucket_key)
+);
+CREATE INDEX ix_auth_rate_limits_expires_at ON auth_rate_limits USING btree (expires_at);

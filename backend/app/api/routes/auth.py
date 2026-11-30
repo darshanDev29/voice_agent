@@ -21,7 +21,7 @@ from fastapi import APIRouter, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 
 from app.services import microsoft_sso
-from app.services.auth_store import AuthStore
+from app.services.auth_store import AuthStore, UserDisabledError
 from app.services.microsoft_sso import SsoConfig, SsoError
 
 logger = logging.getLogger(__name__)
@@ -302,9 +302,14 @@ async def microsoft_callback(
             request, store, "sso-callback", _client_address(request), 30, 600
         )
         tokens = await microsoft_sso.exchange_code(config, code, attempt["verifier"])
-        user = microsoft_sso.user_from_id_token(
+        identity = microsoft_sso.user_from_id_token(
             tokens.get("id_token"), config, attempt["nonce"]
         )
+        try:
+            # Creates the users row on first sign-in, then keeps it up to date.
+            user = await store.record_sign_in(identity)
+        except UserDisabledError as exc:
+            raise SsoError("disabled", "This user has been deactivated.") from exc
     except SsoError as exc:
         logger.warning("Microsoft sign-in failed (%s): %s", exc.code, exc)
         response = RedirectResponse(

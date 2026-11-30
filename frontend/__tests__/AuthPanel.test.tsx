@@ -29,6 +29,13 @@ describe("AuthPanel", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(/sign-in was cancelled/i);
   });
 
+  it("tells a deactivated user to contact their administrator", () => {
+    visit("?error=disabled");
+    render(<AuthPanel />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent(/access .* has been turned off/i);
+  });
+
   it("shows a generic message for unknown error codes", () => {
     visit("?error=something-else");
     render(<AuthPanel />);

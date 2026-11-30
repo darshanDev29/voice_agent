@@ -16,7 +16,7 @@ from app.api.routes.auth import (
 )
 from app.main import create_app
 from app.services import microsoft_sso
-from app.services.auth_store import AuthStore
+from app.services.auth_store import AuthStore, InMemoryAuthStore, SignInIdentity
 from app.services.microsoft_sso import SsoConfig, SsoError, user_from_id_token
 from tests.conftest import isolated_settings
 
@@ -35,9 +35,9 @@ CONFIG = SsoConfig(
 
 
 def build_auth_client(
-    customers_file: Path, auth_database: Path, **overrides: Any
-) -> tuple[TestClient, AuthStore]:
-    store = AuthStore(auth_database)
+    customers_file: Path, **overrides: Any
+) -> tuple[TestClient, InMemoryAuthStore]:
+    store = InMemoryAuthStore()
     values: dict[str, Any] = {
         "auth_enabled": True,
         "customers_json_path": customers_file,
@@ -96,7 +96,7 @@ def nonce_of(client: TestClient, store: AuthStore) -> str:
 def test_password_login_and_registration_are_removed(
     customers_file: Path, tmp_path: Path
 ) -> None:
-    client, _ = build_auth_client(customers_file, tmp_path / "auth.sqlite3")
+    client, _ = build_auth_client(customers_file)
     with client:
         for path in ("/api/auth/register", "/api/auth/login"):
             response = client.post(
@@ -108,7 +108,7 @@ def test_password_login_and_registration_are_removed(
 def test_microsoft_login_redirects_to_the_tenant_with_pkce(
     customers_file: Path, tmp_path: Path
 ) -> None:
-    client, _ = build_auth_client(customers_file, tmp_path / "auth.sqlite3")
+    client, _ = build_auth_client(customers_file)
     with client:
         response = client.get("/api/auth/microsoft/login", follow_redirects=False)
 
@@ -132,7 +132,7 @@ def test_microsoft_login_redirects_to_the_tenant_with_pkce(
 def test_microsoft_callback_signs_the_user_in(
     customers_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client, store = build_auth_client(customers_file, tmp_path / "auth.sqlite3")
+    client, store = build_auth_client(customers_file)
     with client:
         query = start_sign_in(client)
         calls = fake_exchange(monkeypatch, store, nonce=nonce_of(client, store))
@@ -145,19 +145,63 @@ def test_microsoft_callback_signs_the_user_in(
         assert response.status_code == 302
         assert response.headers["location"] == f"{APP_URL}/dashboard"
         assert calls and calls[0][0] == "auth-code"
+        # The user is recorded on first sign-in; the session carries its id.
+        saved = store.users[(TENANT, "oid-1")]
+        assert saved["email"] == "user@example.com"
+        assert saved["name"] == "Example User"
+        assert saved["last_login_at"] is not None
+        expected = {
+            "id": saved["id"],
+            "name": "Example User",
+            "email": "user@example.com",
+        }
         token = response.cookies.get(ACCESS_TOKEN_COOKIE)
         user = read_access_token(token, store.signing_key)
         assert user is not None
-        assert {k: user[k] for k in ("id", "name", "email")} == USER
+        assert {k: user[k] for k in ("id", "name", "email")} == expected
         session = client.get("/api/auth/session").json()
-        assert session == {"enabled": True, "authenticated": True, "user": USER}
+        assert session == {"enabled": True, "authenticated": True, "user": expected}
         assert client.get("/api/queue").status_code == 200
+
+
+def test_a_second_sign_in_updates_the_same_user(
+    customers_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, store = build_auth_client(customers_file)
+    with client:
+        for name in ("Example User", "Renamed User"):
+            query = start_sign_in(client)
+            fake_exchange(monkeypatch, store, nonce=nonce_of(client, store), name=name)
+            client.get(
+                "/api/auth/microsoft/callback",
+                params={"code": "auth-code", "state": query["state"][0]},
+                follow_redirects=False,
+            )
+    assert len(store.users) == 1
+    assert store.users[(TENANT, "oid-1")]["name"] == "Renamed User"
+
+
+def test_a_deactivated_user_cannot_sign_in(
+    customers_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, store = build_auth_client(customers_file)
+    store.users[(TENANT, "oid-1")] = {"id": "user-1", "is_active": False}
+    with client:
+        query = start_sign_in(client)
+        fake_exchange(monkeypatch, store, nonce=nonce_of(client, store))
+        response = client.get(
+            "/api/auth/microsoft/callback",
+            params={"code": "auth-code", "state": query["state"][0]},
+            follow_redirects=False,
+        )
+    assert response.headers["location"] == f"{APP_URL}/?error=disabled"
+    assert ACCESS_TOKEN_COOKIE not in response.cookies
 
 
 def test_microsoft_callback_rejects_a_state_mismatch(
     customers_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client, store = build_auth_client(customers_file, tmp_path / "auth.sqlite3")
+    client, store = build_auth_client(customers_file)
     with client:
         start_sign_in(client)
         calls = fake_exchange(monkeypatch, store, nonce=nonce_of(client, store))
@@ -176,7 +220,7 @@ def test_microsoft_callback_rejects_a_state_mismatch(
 def test_microsoft_callback_without_a_sign_in_attempt_is_rejected(
     customers_file: Path, tmp_path: Path
 ) -> None:
-    client, _ = build_auth_client(customers_file, tmp_path / "auth.sqlite3")
+    client, _ = build_auth_client(customers_file)
     with client:
         response = client.get(
             "/api/auth/microsoft/callback",
@@ -189,7 +233,7 @@ def test_microsoft_callback_without_a_sign_in_attempt_is_rejected(
 def test_microsoft_callback_reports_a_cancelled_sign_in(
     customers_file: Path, tmp_path: Path
 ) -> None:
-    client, _ = build_auth_client(customers_file, tmp_path / "auth.sqlite3")
+    client, _ = build_auth_client(customers_file)
     with client:
         query = start_sign_in(client)
         response = client.get(
@@ -203,7 +247,7 @@ def test_microsoft_callback_reports_a_cancelled_sign_in(
 def test_microsoft_callback_rejects_a_token_with_the_wrong_nonce(
     customers_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client, store = build_auth_client(customers_file, tmp_path / "auth.sqlite3")
+    client, store = build_auth_client(customers_file)
     with client:
         query = start_sign_in(client)
         fake_exchange(monkeypatch, store, nonce="replayed")
@@ -234,11 +278,12 @@ def test_id_token_claims_are_checked(claims: dict[str, Any]) -> None:
 
 def test_id_token_user_falls_back_to_the_email_for_a_missing_name() -> None:
     token = id_token(nonce="n-1", name=None, email="Person@Example.com")
-    assert user_from_id_token(token, CONFIG, "n-1") == {
-        "id": "entra:oid-1",
-        "name": "person@example.com",
-        "email": "person@example.com",
-    }
+    assert user_from_id_token(token, CONFIG, "n-1") == SignInIdentity(
+        tenant_id=TENANT,
+        object_id="oid-1",
+        email="person@example.com",
+        name="person@example.com",
+    )
 
 
 def test_microsoft_sign_in_needs_the_app_registration(
@@ -246,7 +291,6 @@ def test_microsoft_sign_in_needs_the_app_registration(
 ) -> None:
     client, _ = build_auth_client(
         customers_file,
-        tmp_path / "auth.sqlite3",
         azure_tenant_id=None,
         azure_client_id=None,
         azure_client_secret=None,
@@ -259,7 +303,7 @@ def test_microsoft_sign_in_needs_the_app_registration(
 def test_protected_apis_accept_cookie_or_bearer_token(
     customers_file: Path, tmp_path: Path
 ) -> None:
-    client, store = build_auth_client(customers_file, tmp_path / "auth.sqlite3")
+    client, store = build_auth_client(customers_file)
     with client:
         assert client.get("/api/queue").status_code == 401
         token = _issue_access_token(USER, store.signing_key)
@@ -273,7 +317,7 @@ def test_protected_apis_accept_cookie_or_bearer_token(
 def test_logout_revokes_token_and_clears_session_cookie(
     customers_file: Path, tmp_path: Path
 ) -> None:
-    client, store = build_auth_client(customers_file, tmp_path / "auth.sqlite3")
+    client, store = build_auth_client(customers_file)
     with client:
         token = _issue_access_token(USER, store.signing_key)
         client.cookies.set(ACCESS_TOKEN_COOKIE, token)
@@ -289,25 +333,10 @@ def test_logout_revokes_token_and_clears_session_cookie(
         )
 
 
-def test_signing_key_survives_backend_restart(
-    customers_file: Path, tmp_path: Path
-) -> None:
-    database_path = tmp_path / "auth.sqlite3"
-    first_client, first_store = build_auth_client(customers_file, database_path)
-    with first_client:
-        token = _issue_access_token(USER, first_store.signing_key)
-
-    restarted_client, restarted_store = build_auth_client(customers_file, database_path)
-    with restarted_client:
-        user = read_access_token(token, restarted_store.signing_key)
-        assert user is not None
-        assert user["email"] == "user@example.com"
-
-
 def test_logout_rejects_untrusted_browser_origins(
     customers_file: Path, tmp_path: Path
 ) -> None:
-    client, _ = build_auth_client(customers_file, tmp_path / "auth.sqlite3")
+    client, _ = build_auth_client(customers_file)
     with client:
         response = client.post(
             "/api/auth/logout", headers={"Origin": "https://attacker.example"}
@@ -320,10 +349,8 @@ def test_malformed_tokens_are_rejected() -> None:
         assert read_access_token(token, b"test-signing-key" * 2) is None
 
 
-async def test_auth_rate_limits_are_shared_and_persistent(
-    tmp_path: Path,
-) -> None:
-    store = AuthStore(tmp_path / "auth.sqlite3")
+async def test_in_memory_rate_limits_block_after_the_limit() -> None:
+    store = InMemoryAuthStore()
     await store.initialize()
 
     assert await store.consume_rate_limit("login", "user@example.com", 2, 60) == 0
@@ -331,9 +358,9 @@ async def test_auth_rate_limits_are_shared_and_persistent(
     assert await store.consume_rate_limit("login", "user@example.com", 2, 60) > 0
 
 
-async def test_auth_store_accepts_external_signing_key(tmp_path: Path) -> None:
+async def test_auth_store_accepts_external_signing_key() -> None:
     signing_key = b"external-signing-key" * 2
-    store = AuthStore(tmp_path / "auth.sqlite3", signing_key=signing_key)
+    store = InMemoryAuthStore(signing_key=signing_key)
     await store.initialize()
     assert store.signing_key == signing_key
 
