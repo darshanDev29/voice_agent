@@ -21,7 +21,7 @@ from app.api.routes import api_router, auth
 from app.config import Settings, get_settings
 from app.schemas.session import TranscriptTurn
 from app.services import latency
-from app.services.auth_store import AuthStore
+from app.services.auth_store import AuthStore, InMemoryAuthStore, PostgresAuthStore
 from app.services.azure_auth import build_async_credential
 from app.services.conversation import ConversationService
 from app.services.customer_repository import load_customers
@@ -113,6 +113,29 @@ async def build_transcript_storage(
     return InMemoryTranscriptStorage()
 
 
+def build_auth_store(db: PostgresStore | None, signing_key: bytes | None) -> AuthStore:
+    """Users and sign-in state live in PostgreSQL; in memory only without a database."""
+    if isinstance(db, PostgresStore):
+        return PostgresAuthStore(db.pool, db.organization_id, signing_key=signing_key)
+    logger.warning(
+        "DATABASE_URL is not set: dashboard users and sign-in sessions are kept in "
+        "memory and are lost when the backend restarts (development only)"
+    )
+    return InMemoryAuthStore(signing_key=signing_key)
+
+
+async def initialize_auth_store(store: AuthStore) -> None:
+    from psycopg import errors
+
+    try:
+        await store.initialize()
+    except errors.UndefinedTable as exc:
+        raise RuntimeError(
+            "The dashboard sign-in tables are missing from PostgreSQL. Apply the "
+            "migrations first: `alembic upgrade head` (see README)."
+        ) from exc
+
+
 def create_app(
     settings: Settings | None = None,
     storage: TranscriptStorage | None = None,
@@ -132,14 +155,9 @@ def create_app(
         if settings.auth_jwt_secret is not None
         else None
     )
-    user_store = auth_store or AuthStore(
-        settings.auth_database_path, signing_key=configured_jwt_secret
-    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if settings.auth_enabled:
-            await user_store.initialize()
         db: PostgresStore | None = (
             (
                 await PostgresStore.from_settings(settings)
@@ -164,6 +182,10 @@ def create_app(
                 customers = await load_customers(settings.customers_json_path)
                 manager_options = {}
             transcript_storage = storage or await build_transcript_storage(settings, db)
+            if settings.auth_enabled:
+                user_store = auth_store or build_auth_store(db, configured_jwt_secret)
+                await initialize_auth_store(user_store)
+                app.state.auth_store = user_store
         except Exception:
             if db is not None:
                 await db.close()
@@ -236,7 +258,7 @@ def create_app(
         title="Payment Follow-up Agent PoC", version="0.2.0", lifespan=lifespan
     )
     app.state.settings = settings
-    app.state.auth_store = user_store
+    app.state.auth_store = None  # set at startup, once the database is open
     app.include_router(api_router)
 
     @app.middleware("http")

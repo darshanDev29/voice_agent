@@ -319,6 +319,11 @@ class PostgresStore:
     def organization_id(self) -> UUID:
         return self._org
 
+    @property
+    def pool(self) -> AsyncConnectionPool:
+        """The shared connection pool (also used by the sign-in store)."""
+        return self._pool
+
     async def close(self) -> None:
         await self._pool.close()
 
