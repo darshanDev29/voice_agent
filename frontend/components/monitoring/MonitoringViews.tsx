@@ -11,6 +11,7 @@ import type {
   CallItem,
   CallTaskItem,
   CallTranscriptItem,
+  CustomerImportItem,
 } from "@/lib/types";
 
 import { LiveTable, type Column } from "./LiveTable";
@@ -213,6 +214,64 @@ export function CallTranscriptsView() {
       load={api.listCallTranscripts}
       filters={["agent", "user"]}
       filterLabel="Speaker"
+    />
+  );
+}
+
+function dateOnly(iso: string): string {
+  const d = new Date(`${iso}T00:00:00`);
+  return Number.isNaN(d.getTime())
+    ? iso
+    : d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+}
+
+const IMPORT_COLUMNS: Column<CustomerImportItem>[] = [
+  { header: "Imported at", cell: (r) => when(r.imported_at) },
+  {
+    header: "Organization",
+    cell: (r) => <span title={r.organization_id}>{r.organization_name ?? shortId(r.organization_id)}</span>,
+  },
+  {
+    header: "Imported by",
+    cell: (r) => (
+      <span title={`Source: ${r.source}`}>
+        {r.imported_by} <span className="muted small">({humanize(r.source)})</span>
+      </span>
+    ),
+  },
+  { header: "Customer ID", cell: (r) => r.customer_id },
+  { header: "Customer", cell: (r) => r.customer_name },
+  { header: "Phone", cell: (r) => r.phone_number },
+  { header: "Language", cell: (r) => r.preferred_language ?? "—" },
+  { header: "Invoice", cell: (r) => r.invoice_number },
+  { header: "Amount due", cell: (r) => r.amount_due.toLocaleString("en-IN") },
+  { header: "Due date", cell: (r) => dateOnly(r.due_date) },
+  { header: "Payment status", cell: (r) => humanize(r.payment_status) },
+  {
+    header: "Result",
+    cell: (r) => (
+      <span>
+        <span className={`pill pill-${r.client_created ? "ok" : "neutral"}`}>
+          {r.client_created ? "New customer" : "Updated"}
+        </span>{" "}
+        <span className={`pill pill-${r.task_queued ? "warn" : "neutral"}`}>
+          {r.task_queued ? "Call queued" : "Already queued"}
+        </span>
+      </span>
+    ),
+  },
+  { header: "Batch", cell: (r) => <Id value={r.batch_id} /> },
+];
+
+export function CustomerImportsView() {
+  return (
+    <LiveTable
+      label="Customer imports"
+      columns={IMPORT_COLUMNS}
+      rowKey={(r) => r.import_id}
+      load={api.listCustomerImports}
+      filters={["user", "api_client", "service", "anonymous"]}
+      filterLabel="Source"
     />
   );
 }

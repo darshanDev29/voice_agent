@@ -53,6 +53,17 @@ class Settings(BaseSettings):
     # Optional fixed JWT signing key (32+ characters). By default the key is
     # generated once and stored in PostgreSQL (auth_keys).
     auth_jwt_secret: SecretStr | None = None
+    # Optional service key (16+ characters) that lets an ERP / Business Central /
+    # script call POST /api/customers/import with the `X-API-Key` header instead
+    # of a signed-in user. Valid for that one endpoint only; unset = key disabled.
+    import_api_key: SecretStr | None = None
+
+    @field_validator("import_api_key")
+    @classmethod
+    def _import_api_key_is_long_enough(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and len(value.get_secret_value()) < 16:
+            raise ValueError("IMPORT_API_KEY must be at least 16 characters")
+        return value
 
     # --- Transcript storage (Azure Blob, M4) ------------------------------------
     # e.g. https://<account>.blob.core.windows.net. When unset, transcripts are

@@ -6,6 +6,7 @@ import type {
   CallTaskItem,
   CallTranscriptItem,
   ChatResponse,
+  CustomerImportItem,
   CustomerListResponse,
   FinalizeSessionRequest,
   FinalizeSessionResponse,
@@ -119,6 +120,10 @@ export const api = {
   listLatencySamples: (limit: number, offset: number, filter?: string) =>
     request<Page<LatencySampleItem>>(
       `/monitoring/latency/samples${pageQuery(limit, offset, filter, "metric")}`,
+    ),
+  listCustomerImports: (limit: number, offset: number, filter?: string) =>
+    request<Page<CustomerImportItem>>(
+      `/monitoring/customer-imports${pageQuery(limit, offset, filter, "source")}`,
     ),
   listAuditLogs: (limit: number, offset: number) =>
     request<Page<AuditLogItem>>(`/monitoring/audit-logs${pageQuery(limit, offset)}`),

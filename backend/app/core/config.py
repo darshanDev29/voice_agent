@@ -12,7 +12,12 @@ load_dotenv(BACKEND_DIR / ".env", override=False)
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    # The repo-root .env is where DATABASE_URL lives (the app reads it too), so
+    # `alembic` works from backend/ without exporting it. backend/.env wins if both exist.
+    model_config = SettingsConfigDict(
+        env_file=(BACKEND_DIR.parent / ".env", BACKEND_DIR / ".env"),
+        extra="ignore",
+    )
 
     APP_NAME: str = "AI Voice Calling Platform"
     ENVIRONMENT: str = "local"

@@ -35,7 +35,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -433,6 +433,154 @@ class PostgresStore:
                     self._clock(),
                 )
         return row["id"] if row is not None else None
+
+    async def import_pending_invoices(
+        self,
+        records: Sequence[Mapping[str, Any]],
+        *,
+        imported_by: str = "unknown",
+        source: str = "api",
+        organization_id: UUID | None = None,
+    ) -> list[dict[str, Any]]:
+        """Upsert clients + pending invoices and queue a call task for each client.
+
+        Idempotent: clients are keyed by external_client_id, invoices by
+        external_invoice_id, and a client that already has a queued task does
+        not get a second one. Runs in one transaction (all or nothing). The
+        follow-up poller picks the new tasks up on its next check.
+
+        Each record is also written to customer_imports with `imported_by`
+        (who sent it) and `source` ("user", "service" or "api_client"), which
+        the dashboard shows on the Customer imports page.
+
+        `organization_id` is the organization that owns the data (an external
+        API client's own organization); None means the app's own organization.
+        Another organization's customers are stored but not queued for calls:
+        the voice-call queue and sessions only work on the app's own organization.
+        """
+        org = organization_id or self._org
+        queue_calls = org == self._org
+        s = self._statuses
+        # app payment status -> invoices.status (inverse of the configured map).
+        invoice_status = {v: k for k, v in s.invoice_open.items()}
+        now = self._clock()
+        batch_id = uuid.uuid4()
+        results: list[dict[str, Any]] = []
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                for index, rec in enumerate(records):
+                    cur = await conn.execute(
+                        """
+                        INSERT INTO clients (id, organization_id, external_client_id,
+                                             name, phone, language)
+                        VALUES (gen_random_uuid(), %(org)s, %(ext)s, %(name)s,
+                                %(phone)s, %(lang)s)
+                        ON CONFLICT (organization_id, external_client_id)
+                        DO UPDATE SET name = EXCLUDED.name, phone = EXCLUDED.phone,
+                                      language = EXCLUDED.language, updated_at = now()
+                        RETURNING id, (xmax = 0) AS created
+                        """,
+                        {
+                            "org": org,
+                            "ext": rec["customer_id"],
+                            "name": rec["customer_name"],
+                            "phone": rec["phone_number"],
+                            "lang": rec.get("preferred_language")
+                            or self._default_language,
+                        },
+                    )
+                    client = await cur.fetchone()
+                    await conn.execute(
+                        """
+                        INSERT INTO invoices (id, organization_id, client_id,
+                                              external_invoice_id, amount, due_date, status)
+                        VALUES (gen_random_uuid(), %(org)s, %(client)s, %(inv)s,
+                                %(amount)s, %(due)s, %(status)s)
+                        ON CONFLICT (organization_id, external_invoice_id)
+                        DO UPDATE SET client_id = EXCLUDED.client_id,
+                                      amount = EXCLUDED.amount,
+                                      due_date = EXCLUDED.due_date,
+                                      status = EXCLUDED.status, updated_at = now()
+                        """,
+                        {
+                            "org": org,
+                            "client": client["id"],
+                            "inv": rec["invoice_number"],
+                            "amount": rec["amount_due"],
+                            "due": rec["due_date"],
+                            "status": invoice_status[rec["payment_status"]],
+                        },
+                    )
+                    task = None
+                    if queue_calls:
+                        cur = await conn.execute(
+                            """
+                            INSERT INTO call_tasks (id, organization_id, client_id,
+                                                    scheduled_at, status)
+                            SELECT gen_random_uuid(), %(org)s::uuid, %(client)s::uuid,
+                                   %(at)s::timestamptz, %(queued)s::varchar
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM call_tasks
+                                WHERE organization_id = %(org)s::uuid
+                                  AND client_id = %(client)s::uuid
+                                  AND status = %(queued)s::varchar
+                            )
+                            RETURNING id
+                            """,
+                            {
+                                "org": org,
+                                "client": client["id"],
+                                "at": now + timedelta(milliseconds=index),
+                                "queued": s.task_queued,
+                            },
+                        )
+                        task = await cur.fetchone()
+                    await conn.execute(
+                        """
+                        INSERT INTO customer_imports (
+                            id, organization_id, batch_id, imported_by, source,
+                            client_id, external_client_id, customer_name, phone,
+                            language, invoice_number, amount, due_date,
+                            payment_status, client_created, task_queued)
+                        VALUES (gen_random_uuid(), %(org)s, %(batch)s, %(by)s,
+                                %(source)s, %(client)s, %(ext)s, %(name)s,
+                                %(phone)s, %(lang)s, %(inv)s, %(amount)s,
+                                %(due)s, %(status)s, %(created)s, %(queued)s)
+                        """,
+                        {
+                            "org": org,
+                            "batch": batch_id,
+                            "by": imported_by[:255],
+                            "source": source[:30],
+                            "client": client["id"],
+                            "ext": rec["customer_id"],
+                            "name": rec["customer_name"],
+                            "phone": rec["phone_number"],
+                            "lang": rec.get("preferred_language")
+                            or self._default_language,
+                            "inv": rec["invoice_number"],
+                            "amount": rec["amount_due"],
+                            "due": rec["due_date"],
+                            "status": rec["payment_status"],
+                            "created": bool(client["created"]),
+                            "queued": task is not None,
+                        },
+                    )
+                    results.append(
+                        {
+                            "customer_id": rec["customer_id"],
+                            "client_id": str(client["id"]),
+                            "invoice_number": rec["invoice_number"],
+                            "client_created": bool(client["created"]),
+                            "task_queued": task is not None,
+                        }
+                    )
+                await self._audit(
+                    conn,
+                    f"customers.imported count={len(results)} org={org} by={imported_by}",
+                    now,
+                )
+        return results
 
     async def load_due_queue(self) -> list[Customer]:
         """Queued call tasks that became due and were not loaded yet.

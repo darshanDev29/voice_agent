@@ -3,6 +3,7 @@
 from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, status
 
@@ -14,6 +15,7 @@ from app.schemas.monitoring import (
     CallPage,
     CallTaskPage,
     CallTranscriptPage,
+    CustomerImportPage,
     LatencySampleItem,
     LatencySamplePage,
     LatencyStatItem,
@@ -114,6 +116,27 @@ async def list_call_transcripts(
     try:
         return await store.list_call_transcripts(
             limit=limit, offset=offset, speaker=speaker
+        )
+    except DatabaseError as exc:
+        raise _unavailable(exc) from exc
+
+
+@router.get("/customer-imports", response_model=CustomerImportPage)
+async def list_customer_imports(
+    store: MonitoringStoreDep,
+    limit: Limit = 50,
+    offset: Offset = 0,
+    source: Filter = None,
+    organization_id: UUID | None = None,
+) -> CustomerImportPage:
+    """Every organization's imported customers, newest first, with who sent them.
+
+    Staff only: API clients are not accepted on /monitoring. Pass
+    `organization_id` to look at one organization.
+    """
+    try:
+        return await store.list_customer_imports(
+            limit=limit, offset=offset, source=source, organization_id=organization_id
         )
     except DatabaseError as exc:
         raise _unavailable(exc) from exc

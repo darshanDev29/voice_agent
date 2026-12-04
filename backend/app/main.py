@@ -4,6 +4,7 @@ Run locally with:
     uvicorn app.main:create_app --factory --reload --port 8000
 """
 
+import hmac
 import logging
 import re
 import time
@@ -21,6 +22,7 @@ from app.api.routes import api_router, auth
 from app.config import Settings, get_settings
 from app.schemas.session import TranscriptTurn
 from app.services import latency
+from app.services.api_clients import ApiClientStore, PostgresApiClientStore
 from app.services.auth_store import AuthStore, InMemoryAuthStore, PostgresAuthStore
 from app.services.azure_auth import build_async_credential
 from app.services.conversation import ConversationService
@@ -32,6 +34,7 @@ from app.services.database import (
 )
 from app.services.followup import FollowUpScheduler
 from app.services.monitoring import MonitoringStore
+from app.services.principal import Principal
 from app.services.session_manager import SessionManager
 from app.services.transcript_storage import (
     BlobTranscriptStorage,
@@ -64,6 +67,11 @@ class RedactSecretQueryFilter(logging.Filter):
 logging.getLogger("uvicorn.access").addFilter(RedactSecretQueryFilter())
 
 _FROM_SETTINGS = object()
+# The only routes an external organization's API token is accepted on.
+API_CLIENT_ROUTES = {
+    ("POST", "/api/customers/import"),
+    ("GET", "/api/customers/imports"),
+}
 _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
@@ -143,6 +151,7 @@ def create_app(
     today: Callable[[], date] | None = None,
     database: PostgresStore | None | object = _FROM_SETTINGS,
     auth_store: AuthStore | None = None,
+    api_clients: ApiClientStore | None = None,
 ) -> FastAPI:
     """Build the app. Tests inject `storage`, `connector`, `today` and `database`.
 
@@ -235,6 +244,9 @@ def create_app(
         app.state.followup_scheduler = followups
         app.state.monitoring = monitoring
         app.state.database = db
+        app.state.api_clients = api_clients or (
+            PostgresApiClientStore(db.pool) if isinstance(db, PostgresStore) else None
+        )
 
         if live_writer is not None:
             await live_writer.start()
@@ -259,6 +271,7 @@ def create_app(
     )
     app.state.settings = settings
     app.state.auth_store = None  # set at startup, once the database is open
+    app.state.api_clients = None
     app.include_router(api_router)
 
     @app.middleware("http")
@@ -268,13 +281,40 @@ def create_app(
         started = time.monotonic()
         path = request.url.path
         public_api_paths = {
+            "/api/auth/token",  # API clients exchange id + secret (rate limited)
             "/api/auth/microsoft/login",
             "/api/auth/microsoft/callback",
             "/api/auth/session",
             "/api/auth/logout",
             "/api/health",
         }
+        service_key = settings.import_api_key
+        supplied_key = request.headers.get("x-api-key")
         if (
+            service_key is not None
+            and supplied_key
+            and path == "/api/customers/import"
+            and request.method == "POST"
+            and hmac.compare_digest(
+                supplied_key.encode("utf-8"),
+                service_key.get_secret_value().encode("utf-8"),
+            )
+        ):
+            # Legacy shared key (ERP / Business Central): this endpoint only, and
+            # always your own organization. External organizations use API clients.
+            request.state.principal = Principal("service_key", "service:import-api-key")
+            response = await call_next(request)
+        elif (
+            settings.auth_enabled
+            and (request.method, path) in API_CLIENT_ROUTES
+            and (api_principal := await auth.api_client_from_request(request))
+            is not None
+        ):
+            # An external organization's token: only these routes, and the
+            # organization comes from the token, never from the request.
+            request.state.principal = api_principal
+            response = await call_next(request)
+        elif (
             settings.auth_enabled
             and path.startswith("/api/")
             and path not in public_api_paths

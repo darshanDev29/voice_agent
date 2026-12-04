@@ -69,6 +69,31 @@ CREATE TABLE invoices (
 	CONSTRAINT invoices_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES organizations(id) ON DELETE CASCADE
 );
 
+CREATE TABLE customer_imports (
+	organization_id uuid NOT NULL,
+	batch_id uuid NOT NULL,
+	imported_by varchar(255) NOT NULL,
+	source varchar(30) NOT NULL,
+	client_id uuid NULL,
+	external_client_id varchar(100) NOT NULL,
+	customer_name varchar(255) NOT NULL,
+	phone varchar(32) NOT NULL,
+	"language" varchar(50) NULL,
+	invoice_number varchar(100) NOT NULL,
+	amount numeric(14, 2) NOT NULL,
+	due_date date NOT NULL,
+	payment_status varchar(30) NOT NULL,
+	client_created bool NOT NULL,
+	task_queued bool NOT NULL,
+	id uuid NOT NULL,
+	created_at timestamptz DEFAULT now() NOT NULL,
+	updated_at timestamptz DEFAULT now() NOT NULL,
+	CONSTRAINT customer_imports_pkey PRIMARY KEY (id),
+	CONSTRAINT customer_imports_client_id_fkey FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE SET NULL,
+	CONSTRAINT customer_imports_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES organizations(id) ON DELETE CASCADE
+);
+CREATE INDEX ix_customer_imports_org_created ON customer_imports USING btree (organization_id, created_at);
+
 CREATE TABLE workflows (
 	organization_id uuid NOT NULL,
 	trigger_type varchar(50) NOT NULL,

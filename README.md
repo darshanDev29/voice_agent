@@ -180,9 +180,10 @@ Apply the migrations before starting the backend (the backend refuses to start i
 ```powershell
 cd backend
 pip install alembic sqlalchemy psycopg2-binary
-$env:DATABASE_URL = "<same value as in .env>"
 alembic upgrade head
 ```
+
+Alembic reads `DATABASE_URL` from the repo-root `.env` (or `backend/.env`), the same file the app uses, so you don't need to export it. A real environment variable still wins if you set one. If you see `failed to resolve host 'host'`, `DATABASE_URL` was not found and the placeholder was used. Check with `alembic current` (shows the revision the database is on) and `alembic heads` (the latest in the code); `alembic upgrade head` applies whatever is missing.
 
 | App concept | Table | How |
 |---|---|---|
@@ -195,6 +196,8 @@ alembic upgrade head
 | Transcript | `call_transcripts` | One row per turn. |
 | Audit | `audit_logs` | One row per session start and end, and one per user sign-in. |
 | Dashboard users | `users`, `auth_keys`, `auth_revoked_tokens`, `auth_rate_limits` | See [Sign-in](#sign-in-microsoft-entra-id). |
+| Customer imports | `customer_imports` | One row per customer sent through the import API: who sent it, from which organization, and what was in it. Shown on the **Customer imports** page. |
+| External organizations | `api_clients` | One row per outside party's API credentials (client id, hashed secret, permissions, expiry). See [Import customers](#import-customers-with-pending-invoices-api). |
 
 How sessions move through the tables:
 
@@ -213,6 +216,145 @@ Default status values (each one can be changed with a `DATABASE_*_STATUS_*` sett
  The database user needs SELECT on `organizations`, `clients`, `invoices`, `call_tasks` and `calls`; INSERT/UPDATE on `call_tasks`, `calls`, `call_events`, `call_actions`, `call_transcripts` and `audit_logs`; and DELETE on `call_events`, `call_actions` and `call_transcripts`. DELETE is needed so a retried save replaces the rows it wrote earlier instead of duplicating them. For sign-in it also needs SELECT/INSERT/UPDATE on `users` and `auth_keys`, and SELECT/INSERT/UPDATE/DELETE on `auth_revoked_tokens` and `auth_rate_limits`.
 
 `tests/test_database_integration.py` runs the SQL against a real server when `TEST_DATABASE_URL` points at a **scratch** database. It creates the schema in a throwaway Postgres schema and drops it afterwards.
+
+## Import customers with pending invoices (API)
+
+`POST /api/customers/import` saves customers and their pending invoices to PostgreSQL and queues a call for each one. Call it from Postman, Business Central, an ERP or any script. It needs the database (`DATABASE_URL`); without it the API returns 503.
+
+### How it fits together (start here)
+
+Outside organizations (your partners or customers) send their customers and unpaid invoices to this API. Each organization gets its own credentials and sees only its own data. Your staff sign in to the dashboard and see everyone's.
+
+```
+Partner system --(client id + secret)--> POST /api/auth/token --> 15-minute token
+Partner system --(Bearer token)--------> POST /api/customers/import --> clients, invoices, customer_imports
+Partner system --(Bearer token)--------> GET  /api/customers/imports --> their own imports only
+Your staff -----(Microsoft sign-in)----> dashboard "Customer imports" --> every organization's imports
+```
+
+**First-time setup, step by step**
+
+1. Apply the database migrations (creates `customer_imports` and `api_clients`):
+   `cd backend` then `alembic upgrade head`.
+2. Restart the backend so it picks up the new tables.
+3. Create credentials for a partner, from `backend/`:
+   `python -m scripts.manage_api_clients create --organization "Acme Ltd" --name "Acme ERP"`.
+   Copy the client id and secret now, the secret is never shown again. Send them to the partner over a secure channel.
+4. Once there is more than one organization in the database, set `DATABASE_ORGANIZATION_ID` in `.env` to **your own** organization's id, otherwise the backend refuses to start.
+5. Give the partner the public API guide: **`/developers/customer-import`** on the frontend (your staff see the same guide inside the dashboard under **Import API docs** in the sidebar) (for example `http://localhost:3000/developers/customer-import`). It needs no sign-in and explains the token, the fields, the errors and has curl, Python and Node examples. Set `PUBLIC_API_BASE_URL` (frontend env, e.g. `https://followup.example.com`) so the examples show your real address; rebuild the frontend after changing it.
+6. Check the result: sign in to the dashboard and open **Customer imports** (sidebar, under Records). Every row shows the organization, who sent it, and what was in it.
+
+Manage partners later with `python -m scripts.manage_api_clients list`, `rotate --client-id ...` (new secret) and `disable --client-id ...` (stops working at once).
+
+**What it writes** (one transaction, so a bad batch is rolled back as a whole):
+
+1. `clients`: upserted by `customer_id` (stored as `external_client_id`).
+2. `invoices`: upserted by `invoice_number` (stored as `external_invoice_id`).
+3. `call_tasks`: one *queued* task per client, unless the client already has a queued one.
+4. `audit_logs`: one row per batch.
+
+It is safe to send the same data again: rows are updated and no duplicate call is queued. The running agent adds the new tasks to its queue within `FOLLOWUP_POLL_SECONDS` (default 60); a restart also loads them.
+
+**Authentication**: use one of these. Each decides *whose* data the call touches.
+
+- **External organization (API client), the normal way for outside parties.** Each organization gets its own client id and secret from you, and can only write and read **its own** customers.
+  1. You create the credentials (after `alembic upgrade head`, in `backend/`):
+     `python -m scripts.manage_api_clients create --organization "Acme Ltd" --name "Acme ERP"`.
+     It prints the client id and secret **once** (only a hash is stored). Other commands: `list`, `rotate --client-id ...`, `disable --client-id ...` (takes effect at once).
+  2. They exchange them for a 15-minute token: `POST /api/auth/token` with `{"client_id": "...", "client_secret": "..."}`. The reply has `access_token`.
+  3. They send `Authorization: Bearer <access_token>` to `POST /api/customers/import` and `GET /api/customers/imports`. A token works on those two routes only.
+
+  The organization always comes from the token, never from the request body (a body that names an organization is rejected). Limits: 10 failed token attempts per client and 30 per address in 10 minutes, and 60 imports per client per minute.
+  **Their customers are saved and visible, but not queued for calls**: the voice-call queue only works on your own organization. They are listed on **Customer imports** with their organization name.
+- **Signed-in user (your own staff):** send `Authorization: Bearer <token>`, or use the dashboard. Staff import into your own organization and can see **every** organization's imports. For quick tests, copy the `voice_agent_access_token` cookie from the browser after signing in. It expires after 1 hour.
+- **Shared service key (legacy):** set `IMPORT_API_KEY` in `backend/.env` (16+ characters) and send `X-API-Key: <key>`. It cannot tell callers apart and always writes to your own organization, so prefer API clients for outside parties and unset the key once they have moved over.
+
+Once the database holds more than one organization, set `DATABASE_ORGANIZATION_ID` in `backend/.env` to **your own** organization's id. Without it the backend refuses to start.
+
+**Request:** `POST http://localhost:8000/api/customers/import` with `Content-Type: application/json`.
+
+| Field | Required | Rules |
+|---|---|---|
+| `customer_id` | yes | Your customer code. Letters, digits, `_` and `-`, up to 64 characters |
+| `customer_name` | yes | Not empty |
+| `phone_number` | yes | Not empty |
+| `preferred_language` | no | Defaults to `DATABASE_DEFAULT_LANGUAGE` |
+| `invoice_number` | yes | Unique per invoice. Reusing it updates that invoice |
+| `amount_due` | yes | Greater than 0 |
+| `due_date` | yes | `YYYY-MM-DD` |
+| `payment_status` | yes | `unpaid`, `partially_paid` or `overdue` (must map to a status in `DATABASE_INVOICE_STATUS_MAP`) |
+
+Up to 500 customers per request.
+
+Demo body you can send as is:
+
+```json
+{
+  "customers": [
+    {
+      "customer_id": "CUST-2001",
+      "customer_name": "Asha Verma",
+      "phone_number": "+91 98765 43210",
+      "preferred_language": "English",
+      "invoice_number": "INV-7001",
+      "amount_due": 12500.50,
+      "due_date": "2026-11-10",
+      "payment_status": "overdue"
+    },
+    {
+      "customer_id": "CUST-2002",
+      "customer_name": "Rohan Mehta",
+      "phone_number": "+91 91234 56780",
+      "preferred_language": "Hindi",
+      "invoice_number": "INV-7002",
+      "amount_due": 4800.00,
+      "due_date": "2026-12-05",
+      "payment_status": "unpaid"
+    },
+    {
+      "customer_id": "CUST-2003",
+      "customer_name": "Priya Nair",
+      "phone_number": "+91 99887 76655",
+      "preferred_language": "English",
+      "invoice_number": "INV-7003",
+      "amount_due": 7350.75,
+      "due_date": "2026-11-20",
+      "payment_status": "partially_paid"
+    }
+  ]
+}
+```
+
+**Response (200):**
+
+```json
+{
+  "total": 3,
+  "clients_created": 3,
+  "calls_queued": 3,
+  "results": [
+    {
+      "customer_id": "CUST-2001",
+      "client_id": "<clients.id uuid>",
+      "invoice_number": "INV-7001",
+      "client_created": true,
+      "task_queued": true
+    }
+  ]
+}
+```
+
+Sending the same body again returns `clients_created: 0` and `calls_queued: 0`.
+
+| Status | Meaning |
+|---|---|
+| 401 | No sign-in, the token expired, the API client was disabled, or the `X-API-Key` is wrong or `IMPORT_API_KEY` is not set |
+| 403 | The API client lacks the scope (`customers:import` / `customers:read`), or asked for another organization |
+| 429 | Too many token attempts or import requests; wait for `Retry-After` seconds |
+| 422 | A field is invalid (see the rules above) |
+| 503 | `DATABASE_URL` is not set |
+
+Check the result with `GET /api/queue`, or `SELECT * FROM call_tasks ORDER BY created_at DESC LIMIT 5;`.
 
 ## Run locally
 
@@ -269,6 +411,7 @@ cd frontend; npm test; npm run lint; npm run typecheck
 | POST | `/api/auth/logout` | Revoke the current token and clear the browser session cookie |
 | GET | `/api/health` | Readiness: `agent_configured`, `transcript_storage` (also at `/health`) |
 | GET | `/api/customers` | Validated customer list, in file order |
+| POST | `/api/customers/import` | Save customers with pending invoices and queue their calls. Sign-in or `X-API-Key` (see [Import customers](#import-customers-with-pending-invoices-api)) |
 | GET | `/api/queue` | Current position: `position`, `total`, `remaining`, `current_customer`, `active_session_id` |
 | POST | `/api/sessions` | Start a session for the **current** customer. Optional `expected_customer_id` returns 409 if the UI is stale |
 | POST | `/api/sessions/{id}/messages` | Typed turn: `{"text": "..."}`. Send `{"text": null}` to get the agent's opening line. Returns the agent turn, the full transcript, and the validated `proposed_outcome` |

@@ -58,6 +58,40 @@ class User(UUIDPrimaryKey, Timestamps, Base):
     )
 
 
+class ApiClient(UUIDPrimaryKey, Timestamps, Base):
+    """An external organization's credentials for the import API (secret stored hashed)."""
+
+    __tablename__ = "api_clients"
+    __table_args__ = (
+        UniqueConstraint("client_id", name="uq_api_clients_client_id"),
+        Index("ix_api_clients_organization_id", "organization_id"),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    client_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    secret_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Space-separated: customers:import, customers:read.
+    scopes: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+        server_default="customers:import customers:read",
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
 class AuthKey(Base):
     """Secrets the backend generates once and shares across restarts (JWT signing key)."""
 
