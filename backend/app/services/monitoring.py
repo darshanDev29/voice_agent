@@ -26,6 +26,8 @@ from app.schemas.monitoring import (
     CallTranscriptItem,
     CallTranscriptPage,
     CountBucket,
+    CustomerImportItem,
+    CustomerImportPage,
     MonitoringSummary,
 )
 from app.services.database import OUTCOME_ACTION, DatabaseError, StatusValues
@@ -381,6 +383,69 @@ class MonitoringStore:
                     speaker=r["speaker"],
                     text=r["text"],
                     timestamp=r["ts"],
+                )
+                for r in rows
+            ],
+        )
+
+    async def list_customer_imports(
+        self,
+        *,
+        limit: int,
+        offset: int,
+        source: str | None,
+        organization_id: UUID | None = None,
+    ) -> CustomerImportPage:
+        """Imported customers. `organization_id=None` means every organization
+        (staff only); an API client always passes its own organization."""
+        params = {
+            "org": organization_id,
+            "source": source,
+            "limit": limit,
+            "offset": offset,
+        }
+        total, rows = await self._page(
+            """
+            SELECT count(*) AS n FROM customer_imports ci
+            WHERE (%(org)s::uuid IS NULL OR ci.organization_id = %(org)s::uuid)
+              AND (%(source)s::text IS NULL OR ci.source = %(source)s)
+            """,
+            """
+            SELECT ci.id, ci.organization_id, o.name AS organization_name,
+                   ci.batch_id, ci.imported_by, ci.source, ci.client_id,
+                   ci.external_client_id, ci.customer_name, ci.phone, ci.language,
+                   ci.invoice_number, ci.amount, ci.due_date, ci.payment_status,
+                   ci.client_created, ci.task_queued, ci.created_at
+            FROM customer_imports ci
+            LEFT JOIN organizations o ON o.id = ci.organization_id
+            WHERE (%(org)s::uuid IS NULL OR ci.organization_id = %(org)s::uuid)
+              AND (%(source)s::text IS NULL OR ci.source = %(source)s)
+            ORDER BY ci.created_at DESC, ci.id LIMIT %(limit)s OFFSET %(offset)s
+            """,
+            params,
+        )
+        return CustomerImportPage(
+            total=total,
+            items=[
+                CustomerImportItem(
+                    import_id=str(r["id"]),
+                    organization_id=str(r["organization_id"]),
+                    organization_name=r["organization_name"],
+                    batch_id=str(r["batch_id"]),
+                    imported_by=r["imported_by"],
+                    source=r["source"],
+                    client_id=str(r["client_id"]) if r["client_id"] else None,
+                    customer_id=r["external_client_id"],
+                    customer_name=r["customer_name"],
+                    phone_number=r["phone"],
+                    preferred_language=r["language"],
+                    invoice_number=r["invoice_number"],
+                    amount_due=float(r["amount"]),
+                    due_date=r["due_date"],
+                    payment_status=r["payment_status"],
+                    client_created=r["client_created"],
+                    task_queued=r["task_queued"],
+                    imported_at=r["created_at"],
                 )
                 for r in rows
             ],

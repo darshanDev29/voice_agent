@@ -14,15 +14,19 @@ import logging
 import re
 import secrets
 import time
+import uuid
 from math import ceil
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.services import microsoft_sso
+from app.services.api_clients import ApiClient, parse_scopes
 from app.services.auth_store import AuthStore, UserDisabledError
 from app.services.microsoft_sso import SsoConfig, SsoError
+from app.services.principal import Principal
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +138,115 @@ def read_access_token(token: str | None, signing_key: bytes) -> dict[str, str] |
         binascii.Error,
     ):
         return None
+
+
+# --- Tokens for external organizations (API clients) -----------------------------
+# A different audience than the dashboard token, so neither works as the other.
+
+API_TOKEN_AUDIENCE = "payment-followup-import-api"
+API_TOKEN_TTL_SECONDS = 15 * 60
+
+
+def _issue_api_token(client: ApiClient, signing_key: bytes) -> str:
+    now = int(time.time())
+    header = _b64encode(
+        json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode()
+    )
+    payload = _b64encode(
+        json.dumps(
+            {
+                "iss": TOKEN_ISSUER,
+                "aud": API_TOKEN_AUDIENCE,
+                "sub": client.client_id,
+                "name": client.name,
+                "org": str(client.organization_id),
+                "scope": " ".join(sorted(client.scopes)),
+                "iat": now,
+                "exp": now + API_TOKEN_TTL_SECONDS,
+                "jti": secrets.token_urlsafe(16),
+            },
+            separators=(",", ":"),
+        ).encode()
+    )
+    signed = f"{header}.{payload}".encode("ascii")
+    signature = hmac.new(signing_key, signed, hashlib.sha256).digest()
+    return f"{header}.{payload}.{_b64encode(signature)}"
+
+
+def read_api_token(token: str | None, signing_key: bytes) -> dict[str, str] | None:
+    """The claims of a valid API-client token, else None."""
+    if not token or len(token) > 4096:
+        return None
+    try:
+        header_part, payload_part, signature_part = token.split(".")
+        header = json.loads(_b64decode(header_part))
+        payload = json.loads(_b64decode(payload_part))
+        signature = _b64decode(signature_part)
+        expected = hmac.new(
+            signing_key, f"{header_part}.{payload_part}".encode("ascii"), hashlib.sha256
+        ).digest()
+        if (
+            not isinstance(header, dict)
+            or header.get("alg") != "HS256"
+            or header.get("typ") != "JWT"
+            or not hmac.compare_digest(signature, expected)
+            or not isinstance(payload, dict)
+            or payload.get("iss") != TOKEN_ISSUER
+            or payload.get("aud") != API_TOKEN_AUDIENCE
+        ):
+            return None
+        now = int(time.time())
+        issued_at, expires_at = payload.get("iat"), payload.get("exp")
+        if (
+            type(issued_at) is not int
+            or type(expires_at) is not int
+            or expires_at <= now
+            or issued_at > now + 30
+            or expires_at - issued_at > API_TOKEN_TTL_SECONDS
+        ):
+            return None
+        claims = {key: payload.get(key) for key in ("sub", "name", "org", "scope")}
+        if not all(isinstance(value, str) and value for value in claims.values()):
+            return None
+        uuid.UUID(str(claims["org"]))
+        return {key: str(value) for key, value in claims.items()}
+    except (
+        ValueError,
+        TypeError,
+        UnicodeError,
+        json.JSONDecodeError,
+        binascii.Error,
+    ):
+        return None
+
+
+async def api_client_from_request(request: Request) -> Principal | None:
+    """The API client behind a Bearer token, or None if it is not one.
+
+    The client is looked up again on every call, so disabling it (or letting it
+    expire) takes effect at once, not when its 15-minute token runs out.
+    """
+    store = getattr(request.app.state, "auth_store", None)
+    clients = getattr(request.app.state, "api_clients", None)
+    authorization = request.headers.get("authorization", "")
+    scheme, separator, credentials = authorization.partition(" ")
+    if store is None or clients is None or not separator or scheme.casefold() != "bearer":
+        return None
+    claims = read_api_token(credentials.strip(), store.signing_key)
+    if claims is None:
+        return None
+    client = await clients.get_active(claims["sub"])
+    # The token's organization must still be the client's (never trust it alone).
+    if client is None or str(client.organization_id) != claims["org"]:
+        return None
+    await clients.touch(client.client_id)
+    return Principal(
+        "api_client",
+        client.name,
+        organization_id=client.organization_id,
+        subject=client.client_id,
+        scopes=parse_scopes(claims["scope"]) & client.scopes,
+    )
 
 
 def get_request_token(request: Request) -> str | None:
@@ -249,6 +362,58 @@ def _sso_config(request: Request) -> SsoConfig:
 
 def _app_url(request: Request, path: str) -> str:
     return request.app.state.settings.app_base_url.rstrip("/") + path
+
+
+class ApiTokenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(min_length=1, max_length=64)
+    client_secret: str = Field(min_length=1, max_length=256)
+
+
+class ApiTokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    scope: str
+
+
+@router.post("/token", response_model=ApiTokenResponse)
+async def issue_api_token(body: ApiTokenRequest, request: Request) -> ApiTokenResponse:
+    """Exchange an API client's id and secret for a short-lived Bearer token.
+
+    For external organizations (not dashboard users). Send the token as
+    `Authorization: Bearer <token>` to POST /api/customers/import and
+    GET /api/customers/imports. It identifies the client's organization.
+    """
+    store = _get_auth_store(request)
+    clients = getattr(request.app.state, "api_clients", None)
+    if clients is None:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "API client sign-in needs the PostgreSQL database (DATABASE_URL is not set)",
+        )
+    # Throttle guessing, per caller address and per client id.
+    await _enforce_rate_limit(
+        request, store, "api-token-ip", _client_address(request), 30, 600
+    )
+    await _enforce_rate_limit(
+        request, store, "api-token-client", body.client_id, 10, 600
+    )
+    client = await clients.authenticate(body.client_id, body.client_secret)
+    if client is None:
+        logger.warning("API token refused for client %.20s", body.client_id)
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "Invalid client credentials.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    await clients.touch(client.client_id)
+    return ApiTokenResponse(
+        access_token=_issue_api_token(client, store.signing_key),
+        expires_in=API_TOKEN_TTL_SECONDS,
+        scope=" ".join(sorted(client.scopes)),
+    )
 
 
 @router.get("/microsoft/login")

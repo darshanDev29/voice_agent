@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
@@ -12,6 +12,8 @@ from app.schemas.monitoring import (
     CallTranscriptItem,
     CallTranscriptPage,
     CountBucket,
+    CustomerImportItem,
+    CustomerImportPage,
     MonitoringSummary,
 )
 from app.services.database import DatabaseError
@@ -70,6 +72,30 @@ class FakeMonitoringStore:
         )
         return CallTranscriptPage(total=1, items=[item])
 
+    async def list_customer_imports(self, **kwargs: Any) -> CustomerImportPage:
+        self.calls.append(kwargs)
+        item = CustomerImportItem(
+            import_id="i1",
+            organization_id="00000000-0000-0000-0000-0000000000aa",
+            organization_name="Acme Ltd",
+            batch_id="b1",
+            imported_by="user@example.com",
+            source="user",
+            client_id="k1",
+            customer_id="CUST-1001",
+            customer_name="Asha Verma",
+            phone_number="+91 98765 43210",
+            preferred_language="English",
+            invoice_number="INV-5001",
+            amount_due=12500.5,
+            due_date=date(2026, 11, 15),
+            payment_status="overdue",
+            client_created=True,
+            task_queued=True,
+            imported_at=NOW,
+        )
+        return CustomerImportPage(total=1, items=[item])
+
     async def list_audit_logs(self, **kwargs: Any) -> AuditLogPage:
         item = AuditLogItem(
             audit_id="a1", actor="poc", action="call.session_started", timestamp=NOW
@@ -121,6 +147,26 @@ def test_limit_is_validated(
 def test_audit_logs(client: TestClient, fake_store: FakeMonitoringStore) -> None:
     items = client.get("/api/monitoring/audit-logs").json()["items"]
     assert items[0]["action"] == "call.session_started"
+
+
+def test_customer_imports_show_data_and_who_sent_it(
+    client: TestClient, fake_store: FakeMonitoringStore
+) -> None:
+    res = client.get("/api/monitoring/customer-imports?source=user&limit=10")
+    assert res.status_code == 200
+    item = res.json()["items"][0]
+    assert item["imported_by"] == "user@example.com"
+    assert item["customer_name"] == "Asha Verma"
+    assert item["invoice_number"] == "INV-5001"
+    assert item["due_date"] == "2026-11-15"
+    assert item["organization_name"] == "Acme Ltd"
+    # Staff view: no organization filter means every organization.
+    assert fake_store.calls[-1] == {
+        "limit": 10,
+        "offset": 0,
+        "source": "user",
+        "organization_id": None,
+    }
 
 
 def test_call_transcripts(client: TestClient, fake_store: FakeMonitoringStore) -> None:

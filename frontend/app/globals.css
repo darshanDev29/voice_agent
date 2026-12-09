@@ -1143,3 +1143,26 @@ button.json-chip:focus-visible { outline: 2px solid var(--primary); outline-offs
 .auth-sso-error {
   margin-top: 20px;
 }
+
+/* Public developer documentation (no sidebar, no sign-in) */
+.docs { max-width: 860px; margin: 0 auto; padding: 32px 20px 72px; display: grid; gap: 20px; }
+.docs-header h1 { font-size: 2rem; margin: 4px 0 10px; }
+.docs-logo { height: 34px; width: auto; margin-bottom: 28px; display: block; }
+.docs-toc { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 0.9rem; }
+.docs-toc a { color: var(--primary); text-decoration: none; font-weight: 600; }
+.docs-toc a:hover { text-decoration: underline; }
+.docs-section { scroll-margin-top: 16px; line-height: 1.6; }
+.docs-section h2 { margin: 0 0 12px; font-size: 1.25rem; }
+.docs-section h3 { margin: 22px 0 8px; font-size: 1rem; }
+.docs-section ol, .docs-section ul { padding-left: 22px; display: grid; gap: 6px; }
+.docs code { font-family: var(--font-geist-mono), ui-monospace, monospace; font-size: 0.85em; background: color-mix(in srgb, var(--primary) 9%, transparent); padding: 1px 6px; border-radius: 6px; }
+.docs-endpoint { display: flex; align-items: center; gap: 10px; font-size: 1rem; }
+.docs-method { font-size: 0.72rem; font-weight: 700; letter-spacing: 0.06em; color: #fff; background: var(--success); padding: 3px 9px; border-radius: 6px; }
+.docs-method-get { background: var(--primary); }
+.docs-table-wrap { overflow-x: auto; }
+.docs-table-wrap td, .docs-table-wrap th { vertical-align: top; }
+.docs-code { margin: 14px 0; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: #14142b; }
+.docs-code figcaption { font-size: 0.7rem; letter-spacing: 0.08em; text-transform: uppercase; color: #a3a4c0; padding: 8px 14px; border-bottom: 1px solid #2b2a45; }
+.docs-code pre { margin: 0; padding: 14px; overflow-x: auto; color: #ececf7; font-size: 0.82rem; line-height: 1.55; }
+.docs-code code { background: none; padding: 0; font-size: inherit; }
+.docs-footer { text-align: center; }

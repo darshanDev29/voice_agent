@@ -232,6 +232,29 @@ export interface LatencySampleItem {
   session_id: string | null;
 }
 
+export interface CustomerImportItem {
+  import_id: string;
+  /** The organization that owns the imported customer. */
+  organization_id: string;
+  organization_name: string | null;
+  batch_id: string;
+  /** Staff email, an API client's name, or "service:import-api-key" (legacy key). */
+  imported_by: string;
+  source: "user" | "api_client" | "service" | "anonymous" | string;
+  client_id: string | null;
+  customer_id: string;
+  customer_name: string;
+  phone_number: string;
+  preferred_language: string | null;
+  invoice_number: string;
+  amount_due: number;
+  due_date: string;
+  payment_status: string;
+  client_created: boolean;
+  task_queued: boolean;
+  imported_at: string;
+}
+
 export interface AuditLogItem {
   audit_id: string;
   actor: string;

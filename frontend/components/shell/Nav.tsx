@@ -72,6 +72,24 @@ const GROUPS: { label: string; items: { href: string; label: string; icon: React
         ),
       },
       {
+        href: "/customer-imports",
+        label: "Customer imports",
+        icon: (
+          <svg {...ICON}>
+            <path d="M12 3v12M7 10l5 5 5-5M4 21h16" />
+          </svg>
+        ),
+      },
+      {
+        href: "/import-api-docs",
+        label: "Import API docs",
+        icon: (
+          <svg {...ICON}>
+            <path d="M8 6l-6 6 6 6M16 6l6 6-6 6M14 4l-4 16" />
+          </svg>
+        ),
+      },
+      {
         href: "/call-tasks",
         label: "Call tasks",
         icon: (

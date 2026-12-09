@@ -1,6 +1,6 @@
 """Read-only schemas for the live monitoring pages (calls, tasks, events, actions, audit)."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -59,6 +59,32 @@ class AuditLogItem(BaseModel):
     actor: str
     action: str
     timestamp: datetime
+
+
+class CustomerImportItem(BaseModel):
+    import_id: str
+    organization_id: str
+    organization_name: str | None = None
+    batch_id: str
+    imported_by: str
+    source: str
+    client_id: str | None = None
+    customer_id: str
+    customer_name: str
+    phone_number: str
+    preferred_language: str | None = None
+    invoice_number: str
+    amount_due: float
+    due_date: date
+    payment_status: str
+    client_created: bool
+    task_queued: bool
+    imported_at: datetime
+
+
+class CustomerImportPage(BaseModel):
+    total: int
+    items: list[CustomerImportItem]
 
 
 class CallPage(BaseModel):

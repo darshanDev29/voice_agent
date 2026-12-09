@@ -2,7 +2,14 @@ import { NextResponse, type NextRequest } from "next/server";
 
 const backendUrl = process.env.BACKEND_URL ?? "http://localhost:8000";
 
+// Public pages for partners, who have no dashboard account.
+const PUBLIC_PATHS = ["/developers"];
+
 export async function proxy(request: NextRequest) {
+  const path = request.nextUrl.pathname;
+  if (PUBLIC_PATHS.some((p) => path === p || path.startsWith(`${p}/`))) {
+    return NextResponse.next();
+  }
   let sessionResponse: Response;
   try {
     sessionResponse = await fetch(new URL("/api/auth/session", backendUrl), {

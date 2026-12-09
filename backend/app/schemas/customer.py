@@ -32,6 +32,42 @@ class Customer(BaseModel):
     invoice: Invoice
 
 
+class PendingInvoiceImport(BaseModel):
+    """One customer with a pending invoice, as sent by the caller."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    customer_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    customer_name: str = Field(min_length=1)
+    phone_number: str = Field(min_length=1)
+    preferred_language: str | None = None
+    invoice_number: str = Field(min_length=1)
+    amount_due: float = Field(gt=0)
+    due_date: date
+    payment_status: PaymentStatus
+
+
+class PendingInvoiceImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    customers: list[PendingInvoiceImport] = Field(min_length=1, max_length=500)
+
+
+class PendingInvoiceImportItem(BaseModel):
+    customer_id: str
+    client_id: str
+    invoice_number: str
+    client_created: bool
+    task_queued: bool
+
+
+class PendingInvoiceImportResponse(BaseModel):
+    total: int
+    clients_created: int
+    calls_queued: int
+    results: list[PendingInvoiceImportItem]
+
+
 class CustomerListResponse(BaseModel):
     total: int
     customers: list[Customer]
