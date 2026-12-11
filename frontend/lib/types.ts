@@ -108,7 +108,10 @@ export type ReviewFlagKind =
   | "unverified_invoice"
   | "unverified_date"
   | "pressure_or_policy"
-  | "sensitive_data_shared";
+  | "sensitive_data_shared"
+  | "prompt_attack"
+  | "harmful_content"
+  | "other_customer_data";
 
 /** Heuristic screening result for the operator to review (not proof of a problem). */
 export interface ReviewFlag {
@@ -123,6 +126,8 @@ export interface Health {
   agent_configured: boolean;
   transcript_storage: TranscriptStore;
   customer_source?: "postgres" | "json";
+  /** Azure AI Content Safety checks (Prompt Shields, harm categories) are on. */
+  content_safety?: boolean;
 }
 
 /** Outcome the model recorded via its tool, already validated by the backend. */

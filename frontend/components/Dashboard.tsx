@@ -34,8 +34,10 @@ function message(err: unknown): string {
 // still be saying goodbye) before the call is ended automatically.
 const AUTO_END_GRACE_MS = 4000;
 // The backend queues the follow-up call after its delay; poll for it this often.
-// Outcomes that end the call by themselves and start the next customer's call.
-const AUTO_OUTCOMES = ["payment_promised", "reported_paid", "needs_human_review"];
+// Outcomes that end the call by themselves and start the next customer's call
+// (keep in sync with AUTO_END_OUTCOMES in backend/app/services/conversation.py).
+// Any other outcome ends the call when the agent sets end_call after its goodbye.
+const AUTO_OUTCOMES = ["payment_promised", "reported_paid", "needs_human_review", "stop_requested"];
 
 const FOLLOWUP_POLL_MS = 1000;
 // Stop waiting for a follow-up call after this long.

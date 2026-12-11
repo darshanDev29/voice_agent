@@ -33,6 +33,37 @@ class Settings(BaseSettings):
     # Max wait for the session to start / for each agent reply.
     azure_ai_agent_timeout_seconds: float = 45.0
 
+    # --- Or: a realtime model directly (Voice Live API, no Foundry agent) -------
+    # When set (e.g. gpt-realtime-2.1-mini), the app connects to this model on the
+    # project's Foundry resource and supplies the instructions, voice, turn
+    # detection and record_outcome tool itself; AZURE_AI_AGENT_NAME is ignored.
+    # The identity needs the "Cognitive Services User" role on the Foundry resource.
+    azure_ai_model: str | None = None
+    # Voice for the model: an OpenAI voice name (type "openai") or an Azure voice
+    # such as en-US-Ava:DragonHDLatestNeural (type "azure-standard"). Both are
+    # optional: when unset they are chosen from the model (see `model_voice`).
+    # OpenAI voices only work with the gpt-realtime models; any other model
+    # (e.g. gpt-4.1-mini) speaks through an Azure text-to-speech voice.
+    azure_ai_voice: str | None = None
+    azure_ai_voice_type: str | None = None
+    # Speech-to-text for the customer's side of the transcript.
+    azure_ai_transcription_model: str = "azure-speech"
+    azure_ai_voice_live_api_version: str = "2025-10-01"
+    # Cap on each model reply (tokens). 0 removes the cap. Only for AZURE_AI_MODEL.
+    azure_ai_max_response_output_tokens: int = Field(default=200, ge=0, le=4096)
+
+    # --- Call limits (cost control; 0 turns a limit off) ------------------------
+    # The agent is told to say goodbye when a call reaches this length (counted
+    # from the session start) or this many customer turns; the connection to the
+    # model is closed CALL_WRAP_UP_SECONDS later if the call has not ended.
+    call_max_duration_seconds: int = Field(default=600, ge=0)
+    call_max_customer_turns: int = Field(default=25, ge=0)
+    call_wrap_up_seconds: int = Field(default=30, ge=1)
+    # Close the connection to the model when no browser has been on the voice
+    # call and no message has been typed for this long. It reopens by itself
+    # (with the conversation so far) on the next message or voice connection.
+    voice_idle_close_seconds: int = Field(default=120, ge=0)
+
     # --- Azure sign-in (Entra ID) -------------------------------------------------
     # default: DefaultAzureCredential (az login, managed identity, env vars)
     # browser: sign in once in a browser window; no Azure CLI needed
@@ -74,6 +105,19 @@ class Settings(BaseSettings):
 
     # Browser origins allowed to open the voice WebSocket (JSON list in env).
     allowed_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+
+    # --- Azure AI Content Safety (optional) ---------------------------------------
+    # e.g. https://<resource>.cognitiveservices.azure.com. When set, customer
+    # messages are checked with Prompt Shields (attempts to change the agent's
+    # instructions) and customer and agent text with harm-category analysis.
+    # Signs in with AZURE_AUTH_METHOD (role "Cognitive Services User") unless
+    # CONTENT_SAFETY_KEY is set. Unset = off.
+    content_safety_endpoint: str | None = None
+    content_safety_key: SecretStr | None = None
+    # Harm severity (0, 2, 4 or 6) at or above which text is treated as harmful.
+    content_safety_severity_threshold: int = Field(default=4, ge=1, le=7)
+    # A check that takes longer is skipped (the message goes through).
+    content_safety_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
 
     # --- Agent behaviour -----------------------------------------------------
     agent_organization_name: str = "the accounts team"
@@ -175,12 +219,70 @@ class Settings(BaseSettings):
         )
 
     @property
+    def uses_model(self) -> bool:
+        """True when the app talks to AZURE_AI_MODEL directly instead of the agent."""
+        return bool(self.azure_ai_model)
+
+    @property
+    def model_voice(self) -> tuple[str, str]:
+        """(voice name, voice type) for AZURE_AI_MODEL, valid for that model."""
+        return resolve_model_voice(
+            self.azure_ai_model or "", self.azure_ai_voice, self.azure_ai_voice_type
+        )
+
+    @property
     def agent_configured(self) -> bool:
-        return bool(self.azure_ai_project_endpoint and self.azure_ai_agent_name)
+        return bool(
+            self.azure_ai_project_endpoint
+            and (self.azure_ai_model or self.azure_ai_agent_name)
+        )
 
     @property
     def database_configured(self) -> bool:
         return self.database_url is not None
+
+
+DEFAULT_OPENAI_VOICE = "alloy"
+DEFAULT_AZURE_VOICE = "en-US-Ava:DragonHDLatestNeural"
+OPENAI_VOICE_TYPE = "openai"
+AZURE_VOICE_TYPE = "azure-standard"
+
+
+def supports_openai_voices(model: str) -> bool:
+    """True for the GPT realtime models (gpt-realtime*, gpt-4o-realtime*, ...).
+
+    Their audio comes from the model itself, with its built-in OpenAI voices.
+    Every other Voice Live model (gpt-4.1-mini, gpt-5, phi, ...) is a text model
+    that Voice Live gives an Azure text-to-speech voice.
+    """
+    name = model.strip().lower()
+    return name.startswith("gpt-") and "realtime" in name
+
+
+def resolve_model_voice(
+    model: str, voice: str | None, voice_type: str | None
+) -> tuple[str, str]:
+    """Pick a voice the model can use, keeping the configured one when it is valid.
+
+    * Nothing set: an OpenAI voice for realtime models, an Azure voice otherwise.
+    * Only a name set: its type is inferred (Azure names look like en-US-...).
+    * An OpenAI voice with a non-realtime model would be rejected by Voice Live,
+      so the default Azure voice is used instead.
+    """
+    realtime = supports_openai_voices(model)
+    voice = (voice or "").strip() or None
+    voice_type = (voice_type or "").strip() or None
+    if voice_type is None:
+        if voice is None:
+            voice_type = OPENAI_VOICE_TYPE if realtime else AZURE_VOICE_TYPE
+        else:
+            # Azure voice names carry a locale (en-US-AvaNeural); OpenAI's don't.
+            voice_type = OPENAI_VOICE_TYPE if "-" not in voice else AZURE_VOICE_TYPE
+    if voice_type == OPENAI_VOICE_TYPE and not realtime:
+        return DEFAULT_AZURE_VOICE, AZURE_VOICE_TYPE
+    if voice is None:
+        voice = DEFAULT_OPENAI_VOICE if voice_type == OPENAI_VOICE_TYPE else DEFAULT_AZURE_VOICE
+    return voice, voice_type
 
 
 @lru_cache

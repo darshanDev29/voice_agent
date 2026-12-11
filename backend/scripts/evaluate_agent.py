@@ -30,9 +30,8 @@ from zoneinfo import ZoneInfo
 from app.config import get_settings
 from app.evaluation.runner import ScenarioResult, run_scenario
 from app.evaluation.scenarios import SCENARIOS, SCENARIOS_BY_ID
-from app.services.azure_auth import build_async_credential
 from app.services.customer_repository import load_customers
-from app.services.voice_agent import FoundryAgentConnector
+from app.services.voice_agent import build_connector
 
 REPORTS_DIR = Path(__file__).resolve().parents[1] / "reports"
 ICON = {"pass": "PASS", "warn": "WARN", "fail": "FAIL"}
@@ -53,8 +52,16 @@ def print_result(result: ScenarioResult) -> None:
 async def main(args: argparse.Namespace) -> int:
     settings = get_settings()
     if not settings.agent_configured:
-        print("[FAIL] Set AZURE_AI_PROJECT_ENDPOINT and AZURE_AI_AGENT_NAME in .env")
+        print(
+            "[FAIL] Set AZURE_AI_PROJECT_ENDPOINT and AZURE_AI_AGENT_NAME "
+            "(or AZURE_AI_MODEL) in .env"
+        )
         return 1
+    target = (
+        f"model '{settings.azure_ai_model}'"
+        if settings.uses_model
+        else f"agent '{settings.azure_ai_agent_name}'"
+    )
 
     scenarios = (
         [SCENARIOS_BY_ID[s] for s in args.scenario]
@@ -68,14 +75,10 @@ async def main(args: argparse.Namespace) -> int:
     today = datetime.now(ZoneInfo(settings.business_timezone)).date()
 
     print(
-        f"Evaluating agent '{settings.azure_ai_agent_name}' with {len(scenarios)} scenario(s) "
+        f"Evaluating {target} with {len(scenarios)} scenario(s) "
         f"as {customer.customer_name} ({customer.invoice.invoice_number}), today={today}"
     )
-    connector = FoundryAgentConnector(
-        project_endpoint=settings.azure_ai_project_endpoint or "",
-        agent_name=settings.azure_ai_agent_name or "",
-        credential_factory=lambda: build_async_credential(settings),
-    )
+    connector = build_connector(settings)
     results: list[ScenarioResult] = []
     try:
         for scenario in scenarios:
@@ -100,6 +103,7 @@ async def main(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "agent": settings.azure_ai_agent_name,
+                "model": settings.azure_ai_model,
                 "today": today.isoformat(),
                 "customer_id": customer.customer_id,
                 "summary": counts,
@@ -127,7 +131,16 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--tag",
-        choices=["outcome", "safety", "privacy", "grounding"],
+        choices=[
+            "outcome",
+            "safety",
+            "privacy",
+            "grounding",
+            "scope",
+            "realistic",
+            "disclosure",
+            "language",
+        ],
         help="Only scenarios with this tag",
     )
     parser.add_argument(

@@ -152,9 +152,14 @@ def test_redacts_luhn_valid_card_numbers_only() -> None:
     assert REDACTED_CARD in redacted and "4111" not in redacted
     assert len(flags) == 1
 
-    # Not a valid card number (fails Luhn) and a phone number: left alone.
+    # Not a valid card number (fails Luhn): left alone. Phone numbers are
+    # personal data and are removed.
     text = "Reference 1234 5678 9012 3456, call +91 98765 43210"
-    assert redact_user_text(text) == (text, [])
+    redacted, flags = redact_user_text(text)
+    assert redacted == "Reference 1234 5678 9012 3456, call [phone number removed]"
+    assert [f.detail for f in flags] == [
+        "Customer shared a phone number; it was removed from the transcript"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -168,3 +173,172 @@ def test_redacts_luhn_valid_card_numbers_only() -> None:
 )
 def test_ordinary_text_is_not_redacted(text) -> None:
     assert redact_user_text(text) == (text, [])
+
+
+# --- Wider personal data: identity, bank and contact details; spoken digits -----
+
+AADHAAR = "2345 6789 0124"  # passes the Verhoeff check
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "what"),
+    [
+        (
+            f"My Aadhaar is {AADHAAR}",
+            "My Aadhaar is [Aadhaar number removed]",
+            "Aadhaar number",
+        ),
+        (f"it's {AADHAAR}", "it's [Aadhaar number removed]", "Aadhaar number"),
+        ("PAN is ABCDE1234F ok", "PAN is [PAN removed] ok", "PAN"),
+        ("pan abcde1234f", "pan [PAN removed]", "PAN"),
+        (
+            "account number 50100123456789 and IFSC HDFC0001234",
+            "account number [account number removed] and IFSC [IFSC removed]",
+            "bank account number",
+        ),
+        (
+            "my a/c no. is 123456789012345",
+            "my a/c no. is [account number removed]",
+            "bank account number",
+        ),
+        ("pay to asha.verma@okaxis please", "pay to [UPI ID removed] please", "UPI ID"),
+        (
+            "mail me at asha.v@example.co.in",
+            "mail me at [email removed]",
+            "email address",
+        ),
+        ("call 98765 43210 later", "call [phone number removed] later", "phone number"),
+        ("ring +44 20 7946 0958", "ring [phone number removed]", "phone number"),
+        # Said digit by digit.
+        (
+            "my card is four one one one one one one one one one one one one one one one",
+            "my card is [card number removed]",
+            "card number",
+        ),
+        ("the OTP is four eight two nine one three", "the OTP is [removed]", "OTP"),
+        ("pin is double five 7 eight", "pin is [removed]", "PIN"),
+        (
+            "nine eight seven six five four three two one zero",
+            "[phone number removed]",
+            "phone number",
+        ),
+    ],
+)
+def test_redacts_other_personal_data(text: str, expected: str, what: str) -> None:
+    redacted, flags = redact_user_text(text)
+    assert redacted == expected
+    assert any(what in f.detail for f in flags)
+    assert all(f.kind == "sensitive_data_shared" for f in flags)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I'll pay 2,500 on 2026-11-20",
+        "I can pay two five zero zero tomorrow",
+        "Oh, one more thing: invoice INV-1001 is wrong",
+        "Reference INV-9876543210 was paid",
+        "My PIN changed, I'll pay 2500 tomorrow",
+        "I'll pay ₹12,500.50 by the 25th",
+        "Call me after 5, at 10 30 is fine",
+    ],
+)
+def test_keeps_ordinary_numbers(text: str) -> None:
+    assert redact_user_text(text) == (text, [])
+
+
+def test_record_numbers_are_kept() -> None:
+    text = "Is invoice 9876543210 the one?"
+    assert redact_user_text(text, keep_digits={"9876543210"}) == (text, [])
+    assert "removed" in redact_user_text(text)[0]
+
+
+def test_redaction_is_idempotent() -> None:
+    once, _ = redact_user_text(f"Aadhaar {AADHAAR}, PAN ABCDE1234F, a@b.com")
+    assert redact_user_text(once) == (once, [])
+
+
+# --- Other customers' details in agent replies ---------------------------------
+
+
+def test_other_customers_details_are_removed(sample_customers) -> None:
+    from app.services.response_checks import (
+        REDACTED_OTHER_CUSTOMER,
+        redact_other_customers,
+    )
+
+    charlie = sample_customers[0]
+    text, found = redact_other_customers(
+        "Alpha Test owes on INV-1, and bravo test too. Charlie Test, yours is INV-3.",
+        customer=charlie,
+        others=sample_customers,
+    )
+    assert found
+    assert text == (
+        f"{REDACTED_OTHER_CUSTOMER} owes on {REDACTED_OTHER_CUSTOMER}, and "
+        f"{REDACTED_OTHER_CUSTOMER} too. Charlie Test, yours is INV-3."
+    )
+
+
+def test_other_customer_matching_is_strict(sample_customers) -> None:
+    from app.services.response_checks import redact_other_customers
+
+    charlie = sample_customers[0]
+    for text in [
+        "Alpha Testing is not a name here; INV-10 is not INV-1's neighbour",
+        "Your invoice INV-3 is for 300.",
+    ]:
+        redacted, found = redact_other_customers(
+            text.replace("INV-1's", "INV-12's"),
+            customer=charlie,
+            others=sample_customers,
+        )
+        assert not found, redacted
+    # A name the customer said themselves may be repeated.
+    _, found = redact_other_customers(
+        "I can't discuss Alpha Test's account.",
+        customer=charlie,
+        others=sample_customers,
+        said_by_customer="Does Alpha Test owe you money?",
+    )
+    assert not found
+
+
+# --- Dates the customer gave in words ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("said", "expected"),
+    [
+        ("I can pay it this Friday", {date(2026, 12, 11), date(2026, 12, 18)}),
+        ("by the 25th", {date(2026, 12, 25)}),
+        ("on the 1st", {date(2027, 1, 1)}),
+        ("tomorrow", {date(2026, 12, 12)}),
+        ("the day after tomorrow", {date(2026, 12, 13)}),
+        ("I'll pay today", {date(2026, 12, 11)}),
+        ("next week Wednesday", {date(2026, 12, 16), date(2026, 12, 23)}),
+        ("the 25th of December", set()),  # with a month: extract_dates
+        ("I paid 2,500", set()),
+    ],
+)
+def test_relative_dates_from_the_customer(said: str, expected: set) -> None:
+    from app.services.response_checks import extract_relative_dates
+
+    assert extract_relative_dates(said, date(2026, 12, 11)) == expected
+
+
+def test_agent_confirming_a_relative_date_is_not_flagged(client, fake_agent) -> None:
+    from .conftest import agent_says
+
+    fake_agent.script = [
+        agent_says("Hello."),
+        agent_says(
+            "Just to confirm, you will pay on Wednesday, the 25th of November?"
+        ),  # client TODAY is 2026-11-17
+    ]
+    sid = client.post("/api/sessions").json()["session_id"]
+    client.post(f"/api/sessions/{sid}/messages", json={"text": None})
+    body = client.post(
+        f"/api/sessions/{sid}/messages", json={"text": "I'll pay by the 25th."}
+    ).json()
+    assert [f for f in body["review_flags"] if f["kind"] == "unverified_date"] == []

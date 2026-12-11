@@ -6,7 +6,7 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 
 from app.schemas.customer import Customer
 from app.schemas.session import (
@@ -21,6 +21,8 @@ from app.schemas.session import (
     TranscriptTurn,
 )
 from app.services.customer_queue import CustomerQueue, QueueError
+from app.services.outcome_validation import MAX_PROMISE_DAYS_AHEAD
+from app.services.response_checks import redact_summary, screen_transcript
 from app.services.transcript_storage import TranscriptStorage
 
 logger = logging.getLogger(__name__)
@@ -52,6 +54,10 @@ class TranscriptLoadError(Exception):
 
 class SessionStartError(Exception):
     """Recording the new session (e.g. in the database) failed; nothing was started."""
+
+
+class InvalidFinalizeRequestError(ValueError):
+    """The End Session request has a value the backend does not accept (e.g. a date)."""
 
 
 @dataclass(frozen=True)
@@ -91,6 +97,7 @@ class SessionManager:
         on_session_start: Callable[[SessionRecord], Awaitable[None]] | None = None,
         allow_reset: bool = True,
         on_turns_changed: Callable[[str], Awaitable[None]] | None = None,
+        today: Callable[[], date] | None = None,
     ) -> None:
         # Cheap async notification after a turn is added (live persistence).
         self.on_turns_changed = on_turns_changed
@@ -104,6 +111,8 @@ class SessionManager:
         self._queue = CustomerQueue(self._customers)
         self._storage = storage
         self._clock = clock
+        # Business-day "today" for checking promised payment dates.
+        self._today = today or (lambda: self._clock().date())
         self._id_factory = id_factory
         self._sessions: dict[str, SessionRecord] = {}
         # Turns captured server-side (typed conversation via the backend model).
@@ -119,6 +128,10 @@ class SessionManager:
     @property
     def customers(self) -> tuple[Customer, ...]:
         return self._customers
+
+    def known_customers(self) -> list[Customer]:
+        """Every customer this process knows (the queue and follow-up calls)."""
+        return list(self._customers_by_id.values())
 
     def now(self) -> datetime:
         return self._clock()
@@ -318,10 +331,21 @@ class SessionManager:
     ) -> TranscriptDocument:
         """Build the transcript document to persist (caller holds the lock)."""
         session_id = record.session_id
+        today = self._today()
+        self._check_promised_date(request, today)
         outcome, promised, summary = self._resolve_outcome(session_id, request)
-        # Turns captured by the backend are authoritative; otherwise use the
-        # turns the client captured.
-        turns = self._turns.get(session_id) or request.transcript
+        summary, flags = redact_summary(summary)
+        # Turns captured by the backend are authoritative (already screened as
+        # they happened); turns the client captured get the same checks now.
+        turns: Sequence[TranscriptTurn] | None = self._turns.get(session_id)
+        if not turns:
+            turns, turn_flags = screen_transcript(
+                request.transcript,
+                customer=self._customers_by_id[record.customer_id],
+                today=today,
+                others=self._customers_by_id.values(),
+            )
+            flags = [*turn_flags, *flags]
         return TranscriptDocument(
             session_id=record.session_id,
             customer_id=record.customer_id,
@@ -336,8 +360,25 @@ class SessionManager:
                 for number, turn in enumerate(turns, start=1)
             ],
             summary=summary,
-            review_flags=list(self._flags.get(session_id, ())),
+            review_flags=[*self._flags.get(session_id, ()), *flags],
         )
+
+    @staticmethod
+    def _check_promised_date(request: FinalizeSessionRequest, today: date) -> None:
+        """Same range as a date the model records (outcome_validation.py)."""
+        promised = request.promised_payment_date
+        if promised is None or request.session_status != "completed":
+            return
+        if promised < today:
+            raise InvalidFinalizeRequestError(
+                f"promised_payment_date {promised.isoformat()} is in the past "
+                f"(today is {today.isoformat()})"
+            )
+        if promised > today + timedelta(days=MAX_PROMISE_DAYS_AHEAD):
+            raise InvalidFinalizeRequestError(
+                f"promised_payment_date must be within {MAX_PROMISE_DAYS_AHEAD} days "
+                f"of today ({today.isoformat()})"
+            )
 
     async def requeue_customer(self, customer: Customer) -> bool:
         """Add a customer to the end of the queue (follow-up call, after everyone else).

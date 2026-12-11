@@ -1,5 +1,6 @@
 import type { OutcomeProposal, ReviewFlag, TranscriptTurn } from "@/lib/types";
 
+import { BargeInDetector, DEFAULT_BARGE_IN, HARD_STOP_FRAMES, rmsLevel } from "./bargeIn";
 import { AGENT_SAMPLE_RATE, StreamResampler, floatToPcm16, pcm16ToBytes } from "./pcm";
 import { PcmPlayer } from "./player";
 
@@ -74,6 +75,16 @@ export function voiceSocketUrl(sessionId: string): string {
 
 const READY_TIMEOUT_MS = 60_000;
 
+function readFlag(name: string): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(name) === "1";
+  } catch {
+    return false; // storage blocked: use the defaults
+  }
+}
+/** Longest wait for the server's "interrupted" marker before playing audio again. */
+const INTERRUPT_DROP_MAX_MS = 3_000;
+
 export class VoiceSession {
   private ws: WebSocket | null = null;
   private ctx: AudioContext | null = null;
@@ -81,6 +92,18 @@ export class VoiceSession {
   private capture: AudioWorkletNode | null = null;
   private player: PcmPlayer | null = null;
   private resampler: StreamResampler | null = null;
+  /**
+   * localStorage.bargeInHardStop = "1" lets the browser stop the agent itself when
+   * the customer keeps talking over it. Use it only with a headset (see bargeIn.ts).
+   */
+  private readonly bargeIn = new BargeInDetector({
+    ...DEFAULT_BARGE_IN,
+    stopFrames: readFlag("bargeInHardStop") ? HARD_STOP_FRAMES : 0,
+  });
+  /** After a browser barge-in: drop the cut reply's audio until this time. */
+  private dropAudioUntil = 0;
+  /** Set localStorage.bargeInDebug = "1" to log microphone levels while the agent talks. */
+  private readonly debugBargeIn = readFlag("bargeInDebug");
   private muted = false;
   private stopped = false;
 
@@ -103,7 +126,10 @@ export class VoiceSession {
     // Start streaming the microphone only once the agent session is ready.
     this.source = ctx.createMediaStreamSource(this.stream);
     this.capture = new AudioWorkletNode(ctx, "pcm-capture");
-    this.capture.port.onmessage = (event: MessageEvent<Float32Array>) => this.sendAudio(event.data);
+    this.capture.port.onmessage = (event: MessageEvent<Float32Array>) => {
+      this.checkBargeIn(event.data);
+      this.sendAudio(event.data);
+    };
     this.source.connect(this.capture);
     this.capture.connect(ctx.destination); // outputs silence; keeps the node pulled
     return ready;
@@ -112,6 +138,10 @@ export class VoiceSession {
   setMuted(muted: boolean): void {
     this.muted = muted;
     for (const track of this.stream.getAudioTracks()) track.enabled = !muted;
+    if (muted && this.bargeIn.isDucked) {
+      this.bargeIn.confirm(); // no microphone, so nothing to interrupt with
+      this.player?.restore();
+    }
   }
 
   async stop(): Promise<void> {
@@ -149,6 +179,7 @@ export class VoiceSession {
 
       ws.onmessage = (event: MessageEvent) => {
         if (event.data instanceof ArrayBuffer) {
+          if (performance.now() < this.dropAudioUntil) return; // the reply the customer cut off
           this.player?.enqueue(event.data);
           return;
         }
@@ -170,10 +201,14 @@ export class VoiceSession {
             break;
           case "speech_started":
             this.player?.flush(); // barge-in: stop the agent talking over the customer
+            this.bargeIn.confirm();
             this.callbacks.onUserSpeaking(true);
             break;
           case "speech_stopped":
             this.callbacks.onUserSpeaking(false);
+            break;
+          case "interrupted":
+            this.dropAudioUntil = 0; // audio after this marker is a new reply
             break;
           case "agent_closed":
             this.fail(`The voice agent disconnected: ${String(message.reason ?? "unknown reason")}`);
@@ -200,6 +235,31 @@ export class VoiceSession {
         }
       };
     });
+  }
+
+  /** Duck the agent the moment the microphone hears the customer (see bargeIn.ts). */
+  private checkBargeIn(frame: Float32Array): void {
+    const player = this.player;
+    if (this.muted || this.stopped || !player) return;
+    const action = this.bargeIn.onFrame(frame, performance.now(), player.isSpeaking);
+    if (this.debugBargeIn && (player.isSpeaking || action)) {
+      console.debug(
+        `[barge-in] level=${rmsLevel(frame).toFixed(4)} threshold=${this.bargeIn.threshold.toFixed(4)}` +
+          (action ? ` -> ${action}` : ""),
+      );
+    }
+    if (action === "duck") player.duck();
+    else if (action === "restore") player.restore();
+    else if (action === "stop") this.interruptAgent();
+  }
+
+  /** The customer is talking over the agent: stop it here and on the server. */
+  private interruptAgent(): void {
+    this.player?.flush();
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    this.dropAudioUntil = performance.now() + INTERRUPT_DROP_MAX_MS;
+    ws.send(JSON.stringify({ type: "interrupt" }));
   }
 
   private sendAudio(frame: Float32Array): void {

@@ -3,6 +3,8 @@
 Protocol (`/api/sessions/{session_id}/voice`):
   browser -> server  binary : PCM16 little-endian, mono, 24 kHz microphone audio
                      text   : {"type": "stop"} to hang up the browser side
+                              {"type": "interrupt"} the customer talked over the agent
+                              (answered with {"type": "interrupted"})
   server -> browser  binary : PCM16 little-endian, mono, 24 kHz agent audio
                      text   : {"type": "ready" | "transcript", "transcript": [...], "proposed_outcome": ...}
                               {"type": "speech_started" | "speech_stopped" | "response_done"}
@@ -121,8 +123,15 @@ async def voice_session(websocket: WebSocket, session_id: str) -> None:
                     command = json.loads(text)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(command, dict) and command.get("type") == "stop":
+                if not isinstance(command, dict):
+                    continue
+                if command.get("type") == "stop":
                     break
+                if command.get("type") == "interrupt":
+                    await service.interrupt(session_id)
+                    # Agent audio queued before this marker belongs to the cut
+                    # reply; the browser drops it until the marker arrives.
+                    outbox.put_nowait({"type": "interrupted"})
     except WebSocketDisconnect:
         pass
     except AgentError as exc:

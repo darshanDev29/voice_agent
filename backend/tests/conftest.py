@@ -106,6 +106,7 @@ def isolated_settings(**overrides: Any) -> Settings:
         "azure_storage_account_url": None,
         "database_url": None,
         "database_organization_id": None,
+        "content_safety_endpoint": None,
         **overrides,
     }
     return Settings(_env_file=None, **values)
@@ -200,7 +201,7 @@ class FakeConnection:
                     "session": {
                         "model": "gpt-realtime",
                         "output_modalities": ["audio"],
-                        "tools": [{"type": "function", "name": "record_outcome"}],
+                        "tools": self.connector.session_tools,
                     },
                 }
             )
@@ -254,6 +255,10 @@ class FakeConnector:
         self.connections: list[FakeConnection] = []
         self.fail_connect: BaseException | None = None
         self.emit_session_created = True
+        # Tools the Foundry agent reports in session.created.
+        self.session_tools: list[dict[str, Any]] = [
+            {"type": "function", "name": "record_outcome"}
+        ]
         self.closed = False
 
     def connect(self) -> FakeConnection:

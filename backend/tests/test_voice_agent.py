@@ -796,6 +796,133 @@ def test_no_truncation_when_the_agent_audio_was_fully_played() -> None:
     assert not [e for e in conn.sent if e["type"] == "conversation.item.truncate"]
 
 
+def _interrupt_scenario(*, finish_reply: bool):
+    """Agent starts a 1 s reply; the browser interrupts it 0.2 s in."""
+
+    async def scenario():
+        connector = FakeConnector()
+        events = [{"type": "response.created"}, _audio_delta("item_agent_1", 48_000)]
+        if finish_reply:
+            events.append({"type": "response.done", "response": {"output": []}})
+        connector.audio_script = [
+            events,
+            [_audio_delta("item_agent_1", 4_800)],  # arrives after the interrupt
+        ]
+        heard: list = []
+
+        async def on_event(event) -> None:
+            heard.append(event)
+
+        session = _voice_session(connector, on_event=on_event)
+        await session.start()
+        await session.append_audio(b"\x00\x00")
+        await asyncio.sleep(0.2)
+        await session.interrupt()
+        await session.append_audio(b"\x00\x00")
+        await asyncio.sleep(0.05)
+        await session.close()
+        audio = [e for e in heard if isinstance(e, bytes)]
+        return connector.connections[0], audio
+
+    return asyncio.run(scenario())
+
+
+def test_browser_interrupt_cancels_the_reply_and_drops_its_remaining_audio() -> None:
+    conn, audio = _interrupt_scenario(finish_reply=False)
+    cancels = [e for e in conn.sent if e["type"] == "response.cancel"]
+    assert len(cancels) == 1
+    assert cancels[0]["event_id"].startswith("cancel_")
+    truncates = [e for e in conn.sent if e["type"] == "conversation.item.truncate"]
+    assert len(truncates) == 1
+    assert 100 <= truncates[0]["audio_end_ms"] < 1000
+    assert [len(chunk) for chunk in audio] == [48_000]  # the late chunk was dropped
+
+
+def test_browser_interrupt_after_the_reply_finished_only_truncates() -> None:
+    conn, audio = _interrupt_scenario(finish_reply=True)
+    assert not [e for e in conn.sent if e["type"] == "response.cancel"]
+    assert len([e for e in conn.sent if e["type"] == "conversation.item.truncate"]) == 1
+    assert len(audio) == 2  # nothing to drop: no reply was being cut
+
+
+def test_false_alarm_interrupt_does_not_leave_the_agent_silent() -> None:
+    """Echo stops the agent in the browser but the customer says nothing:
+    the silence note still comes, so the agent speaks again."""
+    from app.services.voice_agent import SILENCE_NOTE
+
+    async def scenario():
+        connector = FakeConnector()
+        connector.script = [
+            [_audio_delta("item_agent_1", 480_000), *agent_says("Hello Charlie.")]
+        ]  # 10 s opening, fully generated
+        session = _voice_session(connector, silence_seconds=0.05)
+        await session.start()
+        session.set_idle_prompts(True)
+        await session.create_response()
+        await asyncio.sleep(0.05)
+        await session.interrupt()  # browser hard stop on echo; no speech follows
+        await asyncio.sleep(0.3)
+        await session.close()
+        return connector.connections[0]
+
+    conn = asyncio.run(scenario())
+    assert SILENCE_NOTE in _system_notes(conn)
+
+
+def test_audio_plays_again_on_the_next_reply_after_an_interrupt() -> None:
+    async def scenario():
+        connector = FakeConnector()
+        connector.audio_script = [
+            [{"type": "response.created"}, _audio_delta("item_agent_1", 48_000)],
+            [
+                {"type": "response.done", "response": {"status": "cancelled"}},
+                {"type": "response.created"},
+                _audio_delta("item_agent_2", 4_800),
+            ],
+        ]
+        heard: list = []
+
+        async def on_event(event) -> None:
+            heard.append(event)
+
+        session = _voice_session(connector, on_event=on_event)
+        await session.start()
+        await session.append_audio(b"\x00\x00")
+        await asyncio.sleep(0.1)
+        await session.interrupt()
+        await session.append_audio(b"\x00\x00")
+        await asyncio.sleep(0.05)
+        await session.close()
+        return [len(e) for e in heard if isinstance(e, bytes)]
+
+    assert asyncio.run(scenario()) == [48_000, 4_800]
+
+
+def test_nothing_to_cancel_error_does_not_fail_a_typed_reply() -> None:
+    async def scenario():
+        connector = FakeConnector(
+            [
+                [
+                    {
+                        "type": "error",
+                        "error": {
+                            "message": "Cancellation failed: no active response found",
+                            "event_id": "cancel_1",
+                        },
+                    },
+                    *agent_says("Hello."),
+                ]
+            ]
+        )
+        session = _voice_session(connector)
+        await session.start()
+        reply = await session.request_reply(None)
+        await session.close()
+        return reply
+
+    assert asyncio.run(scenario()) == "Hello."
+
+
 def test_truncate_error_does_not_fail_a_typed_reply() -> None:
     async def scenario():
         connector = FakeConnector(
@@ -819,3 +946,57 @@ def test_truncate_error_does_not_fail_a_typed_reply() -> None:
         return reply
 
     assert asyncio.run(scenario()) == "Hello."
+
+
+# --- Application notes (call limit) --------------------------------------------------
+
+
+def test_note_is_answered_at_once_when_the_agent_is_idle() -> None:
+    async def scenario():
+        connector = FakeConnector()
+        session = _voice_session(connector)
+        await session.start()
+        await session.add_note("NOTE", respond=True)
+        await asyncio.sleep(0.05)
+        await session.close()
+        return connector.connections[0]
+
+    conn = asyncio.run(scenario())
+    assert _system_notes(conn) == ["NOTE"]
+    assert conn.creates == 1
+
+
+def test_note_waits_for_the_running_response() -> None:
+    async def scenario():
+        connector = FakeConnector()
+        session = _voice_session(connector)
+        await session.start()
+        conn = connector.connections[0]
+        await conn.emit({"type": "response.created"})  # the agent is speaking
+        await asyncio.sleep(0.02)
+        await session.add_note("NOTE", respond=True)
+        await asyncio.sleep(0.02)
+        creates_while_speaking = conn.creates
+        await conn.emit(*agent_says("Sure."))  # ... and finishes
+        await asyncio.sleep(0.05)
+        await session.close()
+        return conn, creates_while_speaking
+
+    conn, creates_while_speaking = asyncio.run(scenario())
+    assert creates_while_speaking == 0
+    assert conn.creates == 1
+
+
+def test_note_without_response_only_adds_the_message() -> None:
+    async def scenario():
+        connector = FakeConnector()
+        session = _voice_session(connector)
+        await session.start()
+        await session.add_note("NOTE", respond=False)
+        await asyncio.sleep(0.02)
+        await session.close()
+        return connector.connections[0]
+
+    conn = asyncio.run(scenario())
+    assert _system_notes(conn) == ["NOTE"]
+    assert conn.creates == 0
