@@ -1,3 +1,4 @@
+import json
 import time
 from pathlib import Path
 
@@ -7,7 +8,7 @@ from fastapi.testclient import TestClient
 from app.main import create_app
 from app.services.customer_repository import CustomerDataError
 
-from .conftest import SAMPLE_ORDER, isolated_settings
+from .conftest import SAMPLE_ORDER, TODAY, isolated_settings
 
 TS = "2026-11-16T10:00:05Z"
 
@@ -23,6 +24,7 @@ def test_health(client: TestClient) -> None:
         "agent_configured": True,
         "transcript_storage": "memory",
         "customer_source": "json",
+        "content_safety": False,
     }
 
 
@@ -328,6 +330,7 @@ def test_payment_promise_requeues_customer_after_everyone_else(
     app = create_app(
         isolated_settings(customers_json_path=customers_file, followup_delay_seconds=1),
         connector=fake_agent,
+        today=lambda: TODAY,
     )
     with TestClient(app) as client:
         session = client.post("/api/sessions").json()
@@ -349,3 +352,85 @@ def test_payment_promise_requeues_customer_after_everyone_else(
         queue = client.get("/api/queue").json()
         assert queue["current_customer"]["customer_id"] == SAMPLE_ORDER[0]
         assert client.post("/api/sessions").json()["customer_id"] == SAMPLE_ORDER[0]
+
+
+# --- Finalize guardrails: client-sent transcript, operator date and summary ------
+
+
+def test_client_transcript_is_redacted_and_screened(client: TestClient) -> None:
+    sid = client.post("/api/sessions").json()["session_id"]
+    res = finalize(
+        client,
+        sid,
+        summary="Customer read out card 4111 1111 1111 1111 and OTP 482913",
+        transcript=[
+            {
+                "speaker": "agent",
+                "text": "Please share the OTP you received.",
+                "timestamp": TS,
+            },
+            {
+                "speaker": "user",
+                "text": "My card is 4111 1111 1111 1111",
+                "timestamp": TS,
+            },
+            {
+                "speaker": "agent",
+                "text": "A late fee of INR 500 applies.",
+                "timestamp": TS,
+            },
+        ],
+    )
+    assert res.status_code == 200
+    assert res.json()["session"]["review_flag_count"] >= 4
+
+    doc = client.get(f"/api/sessions/{sid}/transcript").json()
+    saved = json.dumps(doc)
+    assert "4111" not in saved
+    assert "482913" not in saved
+    assert doc["transcript"][1]["text"] == "My card is [card number removed]"
+    kinds = {f["kind"] for f in doc["review_flags"]}
+    assert {
+        "sensitive_data_request",
+        "sensitive_data_shared",
+        "pressure_or_policy",
+        "unverified_amount",
+    } <= kinds
+    assert any("call summary" in f["detail"] for f in doc["review_flags"])
+
+
+@pytest.mark.parametrize("promised", ["2026-11-16", "2027-03-01"])
+def test_operator_promised_date_must_be_in_range(
+    client: TestClient, promised: str
+) -> None:
+    sid = client.post("/api/sessions").json()["session_id"]
+    res = finalize(
+        client, sid, outcome="payment_promised", promised_payment_date=promised
+    )
+    assert res.status_code == 422
+    assert "promised_payment_date" in res.json()["detail"]
+    # Nothing was saved: the session is still open and can be ended correctly.
+    assert client.get("/api/queue").json()["active_session_id"] == sid
+    ok = finalize(
+        client, sid, outcome="payment_promised", promised_payment_date="2026-11-17"
+    )
+    assert ok.status_code == 200
+    assert ok.json()["session"]["promised_payment_date"] == "2026-11-17"
+
+
+def test_client_transcript_loses_other_customers_details(client: TestClient) -> None:
+    sid = client.post("/api/sessions").json()["session_id"]
+    finalize(
+        client,
+        sid,
+        transcript=[
+            {
+                "speaker": "agent",
+                "text": "Alpha Test also owes INR 100.50.",
+                "timestamp": TS,
+            },
+        ],
+    )
+    doc = client.get(f"/api/sessions/{sid}/transcript").json()
+    assert "Alpha Test" not in json.dumps(doc)
+    assert "other_customer_data" in {f["kind"] for f in doc["review_flags"]}

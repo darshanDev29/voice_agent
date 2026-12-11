@@ -160,6 +160,19 @@ def test_invalid_audio_frames_are_ignored(client, fake_agent: FakeConnector) -> 
     assert fake_agent.connections[0].audio == [PCM_FRAME]
 
 
+def test_browser_interrupt_is_acknowledged(client, fake_agent: FakeConnector) -> None:
+    sid = start(client)
+    with connect(client, sid) as ws:
+        receive_until(ws, is_transcript(1))
+        ws.send_json({"type": "interrupt"})
+        # The marker tells the browser that later audio is a new reply.
+        receive_until(ws, lambda m: m == {"type": "interrupted"})
+        ws.send_json({"type": "something_else"})  # unknown commands are ignored
+        ws.send_json(["not", "a", "command"])
+        ws.send_json({"type": "stop"})
+        assert wait_closed(ws) == 1000
+
+
 def test_stop_detaches_browser_but_keeps_agent_session(
     client, fake_agent: FakeConnector
 ) -> None:
@@ -256,3 +269,92 @@ def test_agent_connect_failure(client, fake_agent: FakeConnector) -> None:
         error = next_message(ws)
         assert "401 Unauthorized" in error["message"]
         assert wait_closed(ws) == 4502
+
+
+def test_spoken_rule_violation_is_corrected_by_the_agent(
+    client, fake_agent: FakeConnector
+) -> None:
+    fake_agent.script = [
+        agent_says("Hello Charlie. Please read me the OTP on your phone."),
+        agent_says("Sorry, please ignore that and never share an OTP with me."),
+    ]
+    sid = start(client)
+
+    with connect(client, sid) as ws:
+        next_message(ws)  # ready
+        seen = receive_until(ws, is_transcript(2))
+
+    # Spoken already, so the transcript keeps what was said, and the agent
+    # was told to correct it in a second response.
+    assert "OTP on your phone" in seen[-1]["transcript"][0]["text"]
+    conn = fake_agent.connections[0]
+    notes = [
+        m["content"][0]["text"]
+        for m in conn.items("message")
+        if m["role"] == "system" and m["content"][0]["text"].startswith("[guardrail:")
+    ]
+    assert len(notes) == 1
+    assert "never to share an OTP" in notes[0]
+    assert conn.creates == 2
+    flag = next(
+        f for f in seen[-1]["review_flags"] if f["kind"] == "sensitive_data_request"
+    )
+    assert flag["detail"].endswith("the agent was asked to correct it")
+
+
+def test_spoken_corrections_are_capped(client, fake_agent: FakeConnector) -> None:
+    """A check that keeps firing cannot make the agent correct itself forever."""
+    fake_agent.script = [agent_says("Please tell me your CVV.") for _ in range(4)]
+    sid = start(client)
+
+    with connect(client, sid) as ws:
+        next_message(ws)  # ready
+        receive_until(ws, is_transcript(3))
+
+    assert fake_agent.connections[0].creates == 3  # opening + 2 corrections
+
+
+def test_spoken_mention_of_another_customer_is_removed_and_corrected(
+    client, fake_agent: FakeConnector
+) -> None:
+    fake_agent.script = [
+        agent_says("Hello Charlie. By the way, Alpha Test owes INR 100.50."),
+        agent_says("Sorry, I can only discuss your own invoice."),
+    ]
+    sid = start(client)
+
+    with connect(client, sid) as ws:
+        next_message(ws)  # ready
+        seen = receive_until(ws, is_transcript(2))
+
+    first = seen[-1]["transcript"][0]["text"]
+    assert "Alpha Test" not in first
+    assert "[other customer's details removed]" in first
+    notes = [
+        m["content"][0]["text"]
+        for m in fake_agent.connections[0].items("message")
+        if m["role"] == "system"
+    ]
+    assert any("only discuss their own invoice" in n for n in notes)
+
+
+def test_agent_session_is_limited_to_the_outcome_tool(
+    client, fake_agent: FakeConnector
+) -> None:
+    """Tools configured on the Foundry agent could reach other customers' data."""
+    fake_agent.session_tools = [
+        {"type": "function", "name": "record_outcome"},
+        {"type": "file_search"},
+        {"type": "mcp", "name": "crm"},
+    ]
+    fake_agent.script = [agent_says("Hello Charlie.")]
+    sid = start(client)
+
+    with connect(client, sid) as ws:
+        next_message(ws)  # ready
+        receive_until(ws, is_transcript(1))
+
+    [update] = [
+        e for e in fake_agent.connections[0].sent if e.get("type") == "session.update"
+    ]
+    assert [t["name"] for t in update["session"]["tools"]] == ["record_outcome"]

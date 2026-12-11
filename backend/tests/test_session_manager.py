@@ -18,7 +18,7 @@ from app.services.session_manager import (
 )
 from app.services.transcript_storage import InMemoryTranscriptStorage
 
-from .conftest import SAMPLE_ORDER
+from .conftest import SAMPLE_ORDER, TODAY
 
 
 class FlakyStorage(InMemoryTranscriptStorage):
@@ -39,7 +39,7 @@ def completed(**kwargs) -> FinalizeSessionRequest:
 
 async def test_finalize_saves_transcript_and_advances(sample_customers) -> None:
     storage = InMemoryTranscriptStorage()
-    manager = SessionManager(sample_customers, storage)
+    manager = SessionManager(sample_customers, storage, today=lambda: TODAY)
     session = await manager.start_session()
     turn_time = datetime(2026, 11, 16, 10, 0, 5, tzinfo=UTC)
 

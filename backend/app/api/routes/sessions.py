@@ -11,6 +11,7 @@ from app.schemas.session import (
 from app.services.customer_queue import QueueError
 from app.services.session_manager import (
     FinalizeInProgressError,
+    InvalidFinalizeRequestError,
     SessionNotFoundError,
     SessionStartError,
     TranscriptLoadError,
@@ -61,6 +62,8 @@ async def finalize_session(
             status.HTTP_409_CONFLICT,
             "The transcript for this session is already being saved",
         ) from exc
+    except InvalidFinalizeRequestError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     except TranscriptSaveError as exc:
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,

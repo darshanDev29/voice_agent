@@ -6,7 +6,10 @@ const LABEL: Record<ReviewFlagKind, string> = {
   unverified_amount: "Amount not in the customer record",
   unverified_invoice: "Invoice number not in the customer record",
   unverified_date: "Date not in the record or conversation",
-  sensitive_data_shared: "Customer shared a code or card number (removed)",
+  sensitive_data_shared: "Customer shared a code, card or personal number (removed)",
+  prompt_attack: "Message tried to change the agent's instructions",
+  harmful_content: "Harmful or offensive content",
+  other_customer_data: "Agent mentioned another customer (removed)",
 };
 
 /** Heuristic screening results; shown so the operator can review the conversation. */

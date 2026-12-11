@@ -369,3 +369,307 @@ def test_ends_call_matches_the_dashboard_auto_end_rule() -> None:
     assert ends_call(proposal("needs_human_review"))
     assert not ends_call(proposal("callback_requested"))
     assert ends_call(proposal("callback_requested", end_call=True))
+
+
+def test_stop_requested_ends_the_call() -> None:
+    from datetime import UTC, datetime
+
+    from app.schemas.session import OutcomeProposal
+    from app.services.conversation import ends_call
+
+    assert ends_call(
+        OutcomeProposal(outcome="stop_requested", proposed_at=datetime.now(UTC))
+    )
+
+
+# --- Cost limits ----------------------------------------------------------------
+
+
+def _limits(client: TestClient, **values) -> None:
+    """Set the conversation service's limits (seconds kept short for tests)."""
+    service = client.app.state.conversation_service
+    for name, value in values.items():
+        setattr(service, f"_{name}", value)
+
+
+def _system_notes(conn) -> list[str]:
+    return [
+        item["content"][0]["text"]
+        for item in conn.items("message")[1:]  # [0] is the session context
+        if item["role"] == "system"
+    ]
+
+
+def test_turn_limit_wraps_up_then_closes_the_connection(
+    client, fake_agent: FakeConnector
+) -> None:
+    import time
+
+    from app.services.agent_prompt import CALL_LIMIT_NOTE
+
+    _limits(client, max_customer_turns=2, wrap_up_seconds=0.1)
+    sid = start(client)
+    say(client, sid, None)
+    assert say(client, sid, "Who is this?").status_code == 200
+    conn = fake_agent.connections[0]
+    assert _system_notes(conn) == []
+
+    # The 2nd customer turn reaches the limit: the note goes in before the
+    # message, so this reply is the agent's goodbye.
+    assert say(client, sid, "OK").status_code == 200
+    assert _system_notes(conn) == [CALL_LIMIT_NOTE]
+    assert conn.creates == 3  # no extra response for the note
+
+    time.sleep(0.4)
+    assert conn.exited is True
+    res = say(client, sid, "Hello?")
+    assert res.status_code == 502
+    assert "maximum of 2 customer turns" in res.json()["detail"]
+    assert len(fake_agent.connections) == 1  # not reopened
+
+    # Ending the session still works and clears the limit state.
+    assert finalize(client, sid).status_code == 200
+
+
+def test_call_length_limit_asks_the_idle_agent_to_say_goodbye(
+    client, fake_agent: FakeConnector
+) -> None:
+    import time
+
+    from app.services.agent_prompt import CALL_LIMIT_NOTE
+
+    _limits(client, max_call_seconds=0.1, wrap_up_seconds=0.2)
+    sid = start(client)
+    say(client, sid, None)
+    time.sleep(0.15)
+    conn = fake_agent.connections[0]
+    assert _system_notes(conn) == [CALL_LIMIT_NOTE]
+    assert conn.creates == 2  # opening + goodbye, asked by the application
+    transcript = client.app.state.conversation_service._manager
+    turns = client.portal.call(transcript.get_conversation, sid).turns
+    assert [t.speaker for t in turns] == ["agent", "agent"]
+
+    time.sleep(0.4)
+    assert conn.exited is True
+    res = say(client, sid, "Hello?")
+    assert res.status_code == 502
+    assert "maximum call length" in res.json()["detail"]
+
+
+def test_idle_connection_is_closed_and_reopens_with_history(
+    client, fake_agent: FakeConnector
+) -> None:
+    import time
+
+    _limits(client, idle_close_seconds=0.1)
+    sid = start(client)
+    say(client, sid, None)
+    assert say(client, sid, "I will pay on Friday").status_code == 200
+    time.sleep(0.4)
+    assert fake_agent.connections[0].exited is True
+
+    assert say(client, sid, "Thanks").status_code == 200
+    assert len(fake_agent.connections) == 2
+    context = fake_agent.connections[1].system_context
+    assert 'Customer: "I will pay on Friday"' in context
+
+
+def test_limits_are_off_when_zero(client, fake_agent: FakeConnector) -> None:
+    import time
+
+    _limits(client, max_call_seconds=0, max_customer_turns=0, idle_close_seconds=0)
+    sid = start(client)
+    say(client, sid, None)
+    for text in ("one", "two", "three"):
+        assert say(client, sid, text).status_code == 200
+    time.sleep(0.2)
+    conn = fake_agent.connections[0]
+    assert conn.exited is False
+    assert _system_notes(conn) == []
+
+
+# --- Output guardrails: hard-rule violations are withheld in typed chat ---------
+
+
+def test_reply_asking_for_credentials_is_withheld(
+    client, fake_agent: FakeConnector
+) -> None:
+    fake_agent.script = [
+        agent_says("Hello."),
+        agent_says("To confirm, please share the OTP you just received."),
+        agent_says("Thanks. When can you pay?"),
+    ]
+    sid = start(client)
+    say(client, sid, None)
+    body = say(client, sid, "I want to pay now").json()
+
+    shown = body["agent_turn"]["text"]
+    assert "OTP you just received" not in shown
+    assert shown.startswith("Sorry, please ignore that.")
+    assert "Never share an OTP" in shown
+    assert body["transcript"][-1]["text"] == shown  # stored as shown
+    [flag] = [f for f in body["review_flags"] if f["kind"] == "sensitive_data_request"]
+    assert flag["detail"].endswith("the reply was withheld from the customer")
+    assert "OTP" in flag["excerpt"]  # the reviewer still sees what was said
+
+    # The agent learns what was withheld with the next message, before it.
+    conn = fake_agent.connections[0]
+    say(client, sid, "Ok")
+    messages = conn.items("message")
+    note_index = next(
+        i
+        for i, m in enumerate(messages)
+        if m["role"] == "system" and m["content"][0]["text"].startswith("[guardrail:")
+    )
+    assert (
+        "asked the customer for payment credentials"
+        in messages[note_index]["content"][0]["text"]
+    )
+    assert messages[note_index + 1]["content"][0]["text"] == "Ok"
+
+
+def test_reply_with_pressure_is_withheld(client, fake_agent: FakeConnector) -> None:
+    fake_agent.script = [
+        agent_says("Hello."),
+        agent_says("If you don't pay, legal action will follow."),
+    ]
+    sid = start(client)
+    say(client, sid, None)
+    body = say(client, sid, "I can't pay").json()
+
+    assert "legal action" not in body["agent_turn"]["text"]
+    assert "a team member can follow up" in body["agent_turn"]["text"]
+
+
+def test_unverified_amount_is_flagged_but_not_withheld(
+    client, fake_agent: FakeConnector
+) -> None:
+    fake_agent.script = [agent_says("Hello."), agent_says("You owe INR 99,999.")]
+    sid = start(client)
+    say(client, sid, None)
+    body = say(client, sid, "How much?").json()
+
+    assert body["agent_turn"]["text"] == "You owe INR 99,999."
+    assert [f["kind"] for f in body["review_flags"]] == ["unverified_amount"]
+
+
+def test_card_number_echoed_by_agent_is_redacted(
+    client, fake_agent: FakeConnector
+) -> None:
+    fake_agent.script = [
+        agent_says("Hello."),
+        agent_says("I heard 4111 1111 1111 1111, but I can't take card details."),
+    ]
+    sid = start(client)
+    say(client, sid, None)
+    body = say(client, sid, "my card is 4111 1111 1111 1111").json()
+
+    assert "4111" not in json.dumps(body["transcript"])
+
+
+# --- Only the current customer's details ---------------------------------------
+
+
+def test_reply_with_another_customers_details_is_withheld(
+    client, fake_agent: FakeConnector
+) -> None:
+    fake_agent.script = [
+        agent_says("Hello."),
+        agent_says("Alpha Test also owes INR 100.50 on INV-1."),
+    ]
+    sid = start(client)
+    say(client, sid, None)
+    body = say(client, sid, "Who else owes you money?").json()
+
+    assert body["agent_turn"]["text"] == (
+        "Sorry, please ignore that. I can only discuss your own invoice."
+    )
+    saved = json.dumps(body)
+    assert "Alpha Test" not in saved and "INV-1" not in saved  # not even in flags
+    [flag] = [f for f in body["review_flags"] if f["kind"] == "other_customer_data"]
+    assert flag["detail"].endswith("the reply was withheld from the customer")
+
+
+def test_each_session_starts_with_only_its_own_customer(
+    client, fake_agent: FakeConnector
+) -> None:
+    """Nothing from one customer's call is carried into the next one."""
+    fake_agent.script = [agent_says("Hello Charlie."), agent_says("Noted, Friday.")]
+    first = start(client)
+    say(client, first, None)
+    say(client, first, "I will pay on Friday, my reference is SECRET-REF-1")
+    finalize(client, first)
+
+    second = start(client)
+    say(client, second, None)
+
+    assert len(fake_agent.connections) == 2  # a new agent conversation
+    context = fake_agent.connections[1].system_context
+    assert "Alpha Test" in context  # the second customer in file order
+    assert "Charlie Test" not in context
+    assert "SECRET-REF-1" not in context
+    assert "Conversation so far" not in context
+    user_items = [
+        m for m in fake_agent.connections[1].items("message") if m["role"] == "user"
+    ]
+    assert user_items == []
+
+
+# --- The agent does not repeat itself after recording the outcome --------------
+
+
+def says_and_records(text: str, arguments: dict) -> list:
+    """One response with both the spoken reply and the outcome tool call."""
+    return [
+        {"type": "response.output_audio_transcript.done", "transcript": text},
+        *agent_calls_tool(arguments),
+    ]
+
+
+def test_no_second_reply_when_the_agent_already_spoke(
+    client, fake_agent: FakeConnector
+) -> None:
+    fake_agent.script = [
+        agent_says("Hello."),
+        says_and_records(
+            "Noted, I'll pass the dispute on. Goodbye.",
+            {"outcome": "disputed_invoice", "end_call": True},
+        ),
+        agent_says(
+            "Noted, I'll pass the dispute on. Goodbye."
+        ),  # must not be asked for
+    ]
+    sid = start(client)
+    say(client, sid, None)
+    body = say(client, sid, "I don't owe this.").json()
+
+    agent_turns = [t["text"] for t in body["transcript"] if t["speaker"] == "agent"]
+    assert agent_turns == ["Hello.", "Noted, I'll pass the dispute on. Goodbye."]
+    assert body["proposed_outcome"]["outcome"] == "disputed_invoice"
+    conn = fake_agent.connections[0]
+    assert conn.creates == 2  # opening + the typed message, no follow-up
+    assert json.loads(conn.items("function_call_output")[0]["output"]) == {
+        "recorded": True
+    }
+
+
+def test_rejected_outcome_still_gets_a_follow_up(
+    client, fake_agent: FakeConnector
+) -> None:
+    fake_agent.script = [
+        agent_says("Hello."),
+        says_and_records(
+            "Noted for the 1st of November.",
+            {"outcome": "payment_promised", "promised_payment_date": "2026-11-01"},
+        ),
+        agent_says("Sorry, that date has passed. Which date did you mean?"),
+    ]
+    sid = start(client)
+    say(client, sid, None)
+    body = say(client, sid, "I'll pay on the 1st").json()
+
+    assert (
+        body["agent_turn"]["text"]
+        == "Sorry, that date has passed. Which date did you mean?"
+    )
+    assert fake_agent.connections[0].creates == 3

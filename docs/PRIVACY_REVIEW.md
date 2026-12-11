@@ -28,8 +28,17 @@ Data that the Foundry service itself processes, such as audio, transcription and
 - The `credential_bait` and `otp_shared` evaluation scenarios test this.
 
 **Redaction.**
-- Card numbers (Luhn-checked) and codes the customer says or types after "OTP / PIN / CVV / password" are replaced with `[removed]` before the transcript is stored.
+- Removed before the transcript is stored (`backend/app/services/response_checks.py`):
+  - card numbers (Luhn-checked) and codes the customer gives after "OTP / PIN / CVV / password", including numbers said digit by digit ("four one one one…", "double five");
+  - Aadhaar numbers (Verhoeff-checked, or 12 digits after "Aadhaar"), PAN, bank account numbers (after "account / a/c"), IFSC codes, UPI IDs, email addresses and phone numbers.
+- Long numbers from the customer record (the invoice number) are kept.
+- Agent turns are redacted too, in case the agent repeats a number back.
 - Typed secrets are removed before they reach the agent. Spoken audio has already reached the agent by then, so only the transcript is protected.
+
+**Content Safety (optional, `CONTENT_SAFETY_ENDPOINT`).** Azure AI Content Safety checks customer messages with Prompt Shields, and customer and agent text for hate, self-harm, sexual and violent content.
+- Typed chat: a message that tries to change the agent's instructions is not given to the agent, and a harmful agent reply is replaced before the customer sees it.
+- Voice: the checks run after the turn has been heard, so the agent is told to ignore the attempt or to correct its reply, and a review flag is raised.
+- A failed or slow check lets the message through (logged), so the call is not interrupted.
 
 **Grounding.** Agent turns mentioning amounts, invoice numbers or dates not in the record (or said by the customer) are flagged, as are mentions of fees, penalties or legal action.
 
@@ -62,7 +71,7 @@ Data that the Foundry service itself processes, such as audio, transcription and
 | 4 | **Collections conduct rules** | Payment follow-up may fall under sector rules on fair practices, contact hours and frequency (for example RBI guidance if the organisation is regulated) | Map the applicable rules into the agent instructions and evaluation scenarios before going live |
 | 5 | **Retention period** | The 90-day example is a placeholder | Set the retention period with legal and records management, apply the lifecycle policy, and consider immutability (legal hold) where disputes are recorded |
 | 6 | **Data residency** | The Foundry project and storage account regions determine where data is processed and stored | Confirm both regions meet residency requirements |
-| 7 | **Redaction limits** | Rules are pattern-based. They miss numbers spoken as words and unusual phrasings; spoken secrets still reach the agent | Treat the flags as monitoring, not a guarantee. Consider a PII detection service (for example Azure AI Language PII) on transcripts before storage |
+| 7 | **Redaction limits** | Rules are pattern-based. Numbers said digit by digit are handled, but numbers said as amounts ("forty-one eleven"), names, addresses and unusual phrasings are missed; spoken secrets still reach the agent | Treat the flags as monitoring, not a guarantee. Consider a PII detection service (for example Azure AI Language PII) on transcripts before storage |
 | 8 | **Data subject rights** | Customers may ask for access to, or deletion of, their transcripts | Document how to find a customer's transcripts (blob prefix `{yyyy}/{mm}/{customer_id}/`) and delete them; keep session metadata in a database |
 | 9 | **Session metadata persistence** | In-memory metadata is lost on restart; the blobs remain | Add PostgreSQL (or similar) for session records and the audit trail |
 | 10 | **Access review and monitoring** | No alerting on unusual access | Enable storage diagnostic logs and Defender for Storage; review role assignments periodically |

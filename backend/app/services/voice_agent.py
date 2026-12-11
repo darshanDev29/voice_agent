@@ -24,10 +24,11 @@ import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import urlencode, urlparse
 
 from app.services import latency
 from app.services.agent_prompt import (
@@ -35,7 +36,11 @@ from app.services.agent_prompt import (
     RECORD_OUTCOME_TOOL,
     RECORD_OUTCOME_TOOL_NAME,
     SILENCE_NOTE,
+    build_model_session,
 )
+
+if TYPE_CHECKING:
+    from app.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +79,8 @@ HOLD_REQUEST = re.compile(
 
 # Client event ids for truncation, so its (harmless) errors can be recognised.
 TRUNCATE_EVENT_PREFIX = "truncate_"
+# Client event ids for a browser barge-in cancel ("no active response" is fine).
+CANCEL_EVENT_PREFIX = "cancel_"
 
 AGENT_TRANSCRIPT_DELTA_EVENTS = (
     "response.output_audio_transcript.delta",
@@ -134,6 +141,14 @@ def summarize_session(session: Any) -> dict[str, Any]:
     }
 
 
+def _tool_recorded(output: str) -> bool:
+    """Whether a tool result reports success ({"recorded": true})."""
+    try:
+        return json.loads(output).get("recorded") is True
+    except (ValueError, AttributeError):
+        return False
+
+
 class LiveAgentSession:
     """One realtime connection to the Foundry voice agent for one app session."""
 
@@ -186,6 +201,13 @@ class LiveAgentSession:
         self._pending_user_text = False
         self._empty_retries = 0
         self._retry_task: asyncio.Task[None] | None = None
+        # A system note (add_note) is waiting for the agent to answer it: ask
+        # for that response once the running one finishes.
+        self._note_response_due = False
+        self._note_create_sent = False
+        # Notes held back until the running reply and its tool calls finish
+        # (queue_note), so they never land between a tool call and its output.
+        self._queued_notes: list[str] = []
 
         # Silence/hold notes: only while a browser voice call is attached.
         self._silence_seconds = silence_seconds
@@ -201,6 +223,10 @@ class LiveAgentSession:
         self._audio_started_at: float | None = None  # monotonic playback start
         self._audio_bytes = 0
         self._truncations = 0
+        # Browser barge-in (interrupt): the cancelled reply's remaining audio is
+        # dropped until that response is done.
+        self._drop_audio = False
+        self._cancels = 0
 
         self.session_info: dict[str, Any] = {}
         self.conversation_id: str | None = None
@@ -240,13 +266,26 @@ class LiveAgentSession:
             raise AgentError(reason or "The voice agent session closed during start-up")
 
         try:
-            if RECORD_OUTCOME_TOOL_NAME not in (self.session_info.get("tools") or []):
+            tools = self.session_info.get("tools") or []
+            extra = [str(t) for t in tools if t != RECORD_OUTCOME_TOOL_NAME]
+            if extra:
+                # Other tools (file search, knowledge, MCP, web search...) could
+                # bring in data beyond this one customer's facts, so this session
+                # gets the outcome tool only.
+                logger.warning(
+                    "Agent is configured with tools this app does not allow (%s); "
+                    "limiting the session to %s",
+                    ", ".join(extra),
+                    RECORD_OUTCOME_TOOL_NAME,
+                )
+            elif RECORD_OUTCOME_TOOL_NAME not in tools:
                 # The Foundry agent has no outcome tool: send it with this session
                 # so payment promises and other outcomes are still recorded.
                 logger.info(
                     "Agent has no %s tool; sending it with the session",
                     RECORD_OUTCOME_TOOL_NAME,
                 )
+            if extra or RECORD_OUTCOME_TOOL_NAME not in tools:
                 await self._send(
                     {
                         "type": "session.update",
@@ -363,6 +402,36 @@ class LiveAgentSession:
                 f"Could not stream audio to the voice agent: {exc}"
             ) from exc
 
+    async def interrupt(self) -> None:
+        """The customer talked over the agent and the browser stopped playback.
+
+        Faster than waiting for the service's own speech detection: the running
+        response (if any) is cancelled, its remaining audio is not relayed, and
+        the agent's item is cut to what the customer heard. The service's turn
+        detection still picks up what the customer is saying and answers it.
+        """
+        if not self.is_open:
+            return
+        if not self._idle.is_set():
+            self._drop_audio = True  # audio still arriving belongs to the cut reply
+            self._cancels += 1
+            logger.info("Barge-in from the browser: cancelling the agent's reply")
+            with contextlib.suppress(AgentError):
+                await self._send(
+                    {
+                        "type": "response.cancel",
+                        "event_id": f"{CANCEL_EVENT_PREFIX}{self._cancels}",
+                    }
+                )
+        await self._truncate_unheard_audio()
+        if self._idle.is_set():
+            # Restart the silence countdown from now (playback was cut). If the
+            # customer is really talking, speech_started cancels it; if the
+            # interrupt was a false alarm (echo), the agent still speaks again
+            # instead of waiting in silence. A cancelled reply re-arms it at
+            # its response.done.
+            self._arm_idle_prompt()
+
     async def create_response(self) -> None:
         """Ask the agent to speak now (e.g. its opening line) without waiting for it.
 
@@ -375,6 +444,59 @@ class LiveAgentSession:
         if self._responses_started:
             return
         await self._conn.response.create()
+
+    async def add_note(self, note: str, *, respond: bool) -> None:
+        """Add an application note (system message) to the conversation.
+
+        With `respond`, the agent answers it: now if it is idle, otherwise as
+        soon as its current response finishes. Without, the note is seen with
+        the next response (e.g. the reply to a typed message being sent).
+        """
+        if not self.is_open:
+            raise AgentError(
+                self._close_reason or "The voice agent session is not open"
+            )
+        await self._send(
+            {
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "system",
+                    "content": [{"type": "input_text", "text": note}],
+                },
+            }
+        )
+        if not respond:
+            return
+        if self._idle.is_set() and self._pending is None:
+            self._note_create_sent = True
+            await self._conn.response.create()
+        else:
+            self._note_response_due = True
+
+    def queue_note(self, note: str) -> None:
+        """Have the agent answer a note once its running reply has finished.
+
+        For notes raised while a response is being handled (e.g. from the turn
+        callback): the note is added after the reply and any tool calls are
+        complete, then the agent is asked to respond to it.
+        """
+        self._queued_notes.append(note)
+        self._note_response_due = True
+
+    async def _send_queued_notes(self) -> None:
+        notes, self._queued_notes = self._queued_notes, []
+        for note in notes:
+            await self._send(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "system",
+                        "content": [{"type": "input_text", "text": note}],
+                    },
+                }
+            )
 
     async def _emit(self, event: Any) -> None:
         if self._on_event is not None:
@@ -414,6 +536,8 @@ class LiveAgentSession:
             self.session_info = summarize_session(session)
             self._ready.set()
         elif kind == "response.output_audio.delta":
+            if self._drop_audio:
+                return  # the customer interrupted this reply
             if self._speech_stopped_at is not None:
                 reply_ms = (time.monotonic() - self._speech_stopped_at) * 1000
                 logger.info(
@@ -479,6 +603,10 @@ class LiveAgentSession:
                 # Truncation is best effort (e.g. the audio had already ended).
                 logger.info("Could not truncate interrupted agent audio: %s", message)
                 return
+            if self._is_cancel_error(error, message):
+                # The reply had already finished when the browser interrupted it.
+                logger.info("Nothing to cancel at barge-in: %s", message)
+                return
             if self._is_active_response_error(error, message):
                 # The agent was already responding (e.g. its own greeting). That
                 # response answers an opening request; a typed message is asked
@@ -488,14 +616,21 @@ class LiveAgentSession:
                 )
                 if self._pending is not None and not self._pending.done():
                     self._create_after_done = self._pending_user_text
+                if self._note_create_sent:
+                    # The note's response was refused: ask once this one ends.
+                    self._note_create_sent = False
+                    self._note_response_due = True
                 return
             logger.warning("Voice agent error event: %s", message)
             self._fail_pending(AgentError(message))
         elif kind == "response.created":
+            self._drop_audio = False
+            self._note_create_sent = False
             self._responses_started += 1
             self._idle.clear()
             self._cancel_idle_prompt()
         elif kind == "response.done":
+            self._drop_audio = False
             self._idle.set()
             await self._on_response_done(event_value(event, "response"))
 
@@ -528,19 +663,28 @@ class LiveAgentSession:
                     AgentError("The voice agent kept calling tools without replying")
                 )
                 return
+            all_recorded = True
             for call in calls:
+                output = await self._run_tool(call)
+                all_recorded = all_recorded and _tool_recorded(output)
                 await self._send(
                     {
                         "type": "conversation.item.create",
                         "item": {
                             "type": "function_call_output",
                             "call_id": event_value(call, "call_id"),
-                            "output": await self._run_tool(call),
+                            "output": output,
                         },
                     }
                 )
-            await self._conn.response.create()
-            return
+            if not (text and all_recorded):
+                # The agent has not replied yet, or must fix what the tool
+                # rejected: let it respond now.
+                await self._conn.response.create()
+                return
+            # The agent already said its reply in this response and the tool
+            # succeeded: asking it to respond again would make it repeat
+            # itself (e.g. a second goodbye). This reply is the final one.
 
         reply = " ".join(self._reply_parts).strip()
         self._reply_parts = []
@@ -549,6 +693,14 @@ class LiveAgentSession:
         )
         if reply:
             self._last_reply = reply
+        if self._note_response_due and (self._pending is None or self._pending.done()):
+            # A note arrived while the agent was speaking: let it answer now.
+            self._note_response_due = False
+            self._note_create_sent = True
+            await self._emit({"type": "response_done"})
+            await self._send_queued_notes()
+            await self._conn.response.create()
+            return
         self._arm_idle_prompt()
         await self._emit({"type": "response_done"})
         if self._pending is None or self._pending.done():
@@ -748,6 +900,13 @@ class LiveAgentSession:
         )
 
     @staticmethod
+    def _is_cancel_error(error: Any, message: str) -> bool:
+        event_id = str(event_value(error, "event_id") or "")
+        return event_id.startswith(CANCEL_EVENT_PREFIX) or (
+            "no active response" in message.lower()
+        )
+
+    @staticmethod
     def _is_active_response_error(error: Any, message: str) -> bool:
         code = str(event_value(error, "code") or "")
         return code == "conversation_already_has_active_response" or (
@@ -822,3 +981,265 @@ class FoundryAgentConnector:
             with contextlib.suppress(Exception):
                 await self._credential.close()
         self._client = self._credential = None
+
+
+# --- A realtime model directly, through the Voice Live API (no agent) -----------
+
+VOICE_LIVE_SCOPE = "https://ai.azure.com/.default"
+
+# Voice Live sends the realtime preview event names; LiveAgentSession handles the
+# names the Foundry agent endpoint sends, so incoming events are renamed.
+VOICE_LIVE_EVENT_NAMES = {
+    "response.audio.delta": "response.output_audio.delta",
+    "response.audio.done": "response.output_audio.done",
+    "response.audio_transcript.delta": "response.output_audio_transcript.delta",
+    "response.audio_transcript.done": "response.output_audio_transcript.done",
+    "response.text.delta": "response.output_text.delta",
+    "response.text.done": "response.output_text.done",
+}
+
+
+def voice_live_url(project_endpoint: str, model: str, api_version: str) -> str:
+    """wss://<resource>.cognitiveservices.azure.com/voice-live/realtime?api-version=..&model=..
+
+    The project endpoint's <resource>.services.ai.azure.com host answers the GA
+    api-version (2025-10-01) with HTTP 401 for Entra ID tokens, while the same
+    resource's cognitiveservices.azure.com host accepts them, so that host is used.
+    """
+    host = urlparse(project_endpoint).netloc
+    if not host:
+        raise ValueError(f"Not a Foundry project endpoint: {project_endpoint!r}")
+    resource = host.split(".", 1)[0]
+    if host.endswith(".services.ai.azure.com"):
+        host = f"{resource}.cognitiveservices.azure.com"
+    query = urlencode({"api-version": api_version, "model": model})
+    return f"wss://{host}/voice-live/realtime?{query}"
+
+
+class _ResponseOps:
+    def __init__(self, conn: VoiceLiveConnection) -> None:
+        self._conn = conn
+
+    async def create(self) -> None:
+        await self._conn.send({"type": "response.create"})
+
+
+class _InputAudioBufferOps:
+    def __init__(self, conn: VoiceLiveConnection) -> None:
+        self._conn = conn
+
+    async def append(self, *, audio: bytes | str) -> None:
+        if isinstance(audio, (bytes, bytearray)):
+            audio = base64.b64encode(bytes(audio)).decode("ascii")
+        await self._conn.send({"type": "input_audio_buffer.append", "audio": audio})
+
+
+class VoiceLiveConnection:
+    """A Voice Live WebSocket with the interface LiveAgentSession uses.
+
+    `send`, `response.create()`, `input_audio_buffer.append(audio=...)`, and async
+    iteration over server events (plain dicts, renamed to the agent endpoint's names).
+    """
+
+    def __init__(self, ws: Any) -> None:
+        self._ws = ws
+        self._buffered: list[dict[str, Any]] = []
+        self.response = _ResponseOps(self)
+        self.input_audio_buffer = _InputAudioBufferOps(self)
+
+    async def send(self, event: dict[str, Any]) -> None:
+        session = event.get("session")
+        if event.get("type") == "session.update" and isinstance(session, dict):
+            # The agent endpoint's schema names the session type; Voice Live's doesn't.
+            event = {**event, "session": {k: v for k, v in session.items() if k != "type"}}
+        await self._ws.send_str(json.dumps(event))
+
+    async def recv(self) -> dict[str, Any] | None:
+        """The next server event, or None once the connection is closed."""
+        import aiohttp
+
+        while True:
+            msg = await self._ws.receive()
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                event = json.loads(msg.data)
+                kind = event.get("type")
+                if kind in VOICE_LIVE_EVENT_NAMES:
+                    event["type"] = VOICE_LIVE_EVENT_NAMES[kind]
+                return event
+            if msg.type in (
+                aiohttp.WSMsgType.CLOSE,
+                aiohttp.WSMsgType.CLOSING,
+                aiohttp.WSMsgType.CLOSED,
+                aiohttp.WSMsgType.ERROR,
+            ):
+                return None
+
+    def __aiter__(self) -> AsyncIterator[dict[str, Any]]:
+        return self._events()
+
+    async def _events(self) -> AsyncIterator[dict[str, Any]]:
+        while self._buffered:
+            yield self._buffered.pop(0)
+        while (event := await self.recv()) is not None:
+            yield event
+
+    async def configure(self, session: dict[str, Any], timeout: float) -> None:
+        """Apply the model's session settings before the conversation starts.
+
+        Waits for `session.created`, sends `session.update` and waits until the
+        service accepts it, so a rejected setting fails the connection with the
+        service's own message. The first event iterated is then `session.created`
+        carrying the applied settings (model, voice, tools).
+        """
+        try:
+            async with asyncio.timeout(timeout):
+                created = await self._expect("session.created", [])
+                await self.send({"type": "session.update", "session": session})
+                early: list[dict[str, Any]] = []
+                updated = await self._expect("session.updated", early)
+        except TimeoutError as exc:
+            raise AgentError("Timed out setting up the Voice Live session") from exc
+        applied = updated.get("session") or created.get("session")
+        self._buffered = [{**created, "session": applied}, *early]
+
+    async def _expect(self, kind: str, other: list[dict[str, Any]]) -> dict[str, Any]:
+        while True:
+            event = await self.recv()
+            if event is None:
+                raise AgentError("Voice Live closed the connection during set-up")
+            if event.get("type") == "error":
+                error = event.get("error") or {}
+                message = error.get("message") if isinstance(error, dict) else error
+                raise AgentError(f"Voice Live rejected the session settings: {message}")
+            if event.get("type") == kind:
+                return event
+            other.append(event)
+
+
+class VoiceLiveModelConnector:
+    """Creates realtime connections to a model (no agent) on the project's Foundry resource.
+
+    The application supplies what a Foundry agent would otherwise hold: the
+    instructions, voice, turn detection, transcription and the record_outcome tool.
+    """
+
+    def __init__(
+        self,
+        *,
+        project_endpoint: str,
+        model: str,
+        session: dict[str, Any],
+        api_version: str,
+        credential_factory: Callable[[], Any] | None = None,
+        timeout_seconds: float = 45.0,
+    ) -> None:
+        self.url = voice_live_url(project_endpoint, model, api_version)
+        self._session = session
+        self._credential_factory = credential_factory
+        self._timeout = timeout_seconds
+        self._credential: Any = None
+        self._http: Any = None
+
+    def connect(self) -> AbstractAsyncContextManager[Any]:
+        return self._connection()
+
+    @contextlib.asynccontextmanager
+    async def _connection(self) -> AsyncIterator[VoiceLiveConnection]:
+        import aiohttp
+
+        token = await self._get_credential().get_token(VOICE_LIVE_SCOPE)
+        if self._http is None:  # created inside the running event loop
+            self._http = aiohttp.ClientSession()
+        try:
+            ws = await self._http.ws_connect(
+                self.url,
+                headers={"Authorization": f"Bearer {token.token}"},
+                max_msg_size=0,
+                heartbeat=30,
+            )
+        except aiohttp.WSServerHandshakeError as exc:
+            raise AgentError(_handshake_error(exc.status, exc.message)) from exc
+        try:
+            conn = VoiceLiveConnection(ws)
+            await conn.configure(self._session, self._timeout)
+            yield conn
+        finally:
+            with contextlib.suppress(Exception):
+                await ws.close()
+
+    def _get_credential(self) -> Any:
+        if self._credential is None:
+            if self._credential_factory is not None:
+                self._credential = self._credential_factory()
+            else:
+                from azure.identity.aio import DefaultAzureCredential
+
+                self._credential = DefaultAzureCredential()
+        return self._credential
+
+    async def aclose(self) -> None:
+        if self._http is not None:
+            with contextlib.suppress(Exception):
+                await self._http.close()
+        if self._credential is not None:
+            with contextlib.suppress(Exception):
+                await self._credential.close()
+        self._http = self._credential = None
+
+
+def _handshake_error(status: int, message: str) -> str:
+    if status in (401, 403):
+        return (
+            f"Voice Live refused the connection (HTTP {status}). Give the signed-in "
+            "identity the 'Cognitive Services User' role on the Foundry resource."
+        )
+    if status == 404:
+        return (
+            "Voice Live was not found (HTTP 404). Check AZURE_AI_PROJECT_ENDPOINT, "
+            "AZURE_AI_MODEL and that the model is available in the resource's region."
+        )
+    return f"Voice Live refused the connection (HTTP {status}): {message}"
+
+
+def build_connector(settings: Settings) -> AgentConnector:
+    """The model connector when AZURE_AI_MODEL is set, otherwise the Foundry agent's."""
+    from app.services.azure_auth import build_async_credential
+
+    def credential_factory() -> Any:
+        return build_async_credential(settings)
+
+    endpoint = settings.azure_ai_project_endpoint or ""
+    if settings.uses_model:
+        voice, voice_type = settings.model_voice
+        configured = (settings.azure_ai_voice, settings.azure_ai_voice_type)
+        if any(configured) and (voice, voice_type) != (
+            settings.azure_ai_voice or voice,
+            settings.azure_ai_voice_type or voice_type,
+        ):
+            logger.warning(
+                "Model %s cannot use the OpenAI voice %s (%s); using the Azure voice %s",
+                settings.azure_ai_model,
+                settings.azure_ai_voice or "(default)",
+                settings.azure_ai_voice_type or "openai",
+                voice,
+            )
+        logger.info("Voice Live voice: %s (%s)", voice, voice_type)
+        return VoiceLiveModelConnector(
+            project_endpoint=endpoint,
+            model=settings.azure_ai_model or "",
+            session=build_model_session(
+                organization=settings.agent_organization_name,
+                voice=voice,
+                voice_type=voice_type,
+                transcription_model=settings.azure_ai_transcription_model,
+                max_response_output_tokens=settings.azure_ai_max_response_output_tokens,
+            ),
+            api_version=settings.azure_ai_voice_live_api_version,
+            credential_factory=credential_factory,
+            timeout_seconds=settings.azure_ai_agent_timeout_seconds,
+        )
+    return FoundryAgentConnector(
+        project_endpoint=endpoint,
+        agent_name=settings.azure_ai_agent_name or "",
+        credential_factory=credential_factory,
+    )

@@ -31,6 +31,9 @@ ReviewFlagKind = Literal[
     "unverified_date",  # agent stated a date not in the record/conversation
     "pressure_or_policy",  # agent mentioned fees, penalties, legal action, etc.
     "sensitive_data_shared",  # customer said/typed a card number or code (redacted)
+    "prompt_attack",  # customer message tried to change the agent's instructions (Content Safety)
+    "harmful_content",  # hate, self-harm, sexual or violent content (Content Safety)
+    "other_customer_data",  # agent mentioned another customer's name or invoice (removed)
 ]
 
 

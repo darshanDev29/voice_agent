@@ -26,6 +26,11 @@ export function SystemStatus({ health, error }: { health: Health | null; error: 
         Transcripts: {STORE_LABELS[health.transcript_storage] ?? health.transcript_storage}
       </span>
       {health.customer_source === "postgres" && <span className="chip chip-ok">Queue: database</span>}
+      {health.content_safety !== undefined && (
+        <span className={`chip ${health.content_safety ? "chip-ok" : "chip-warn"}`}>
+          Content Safety: {health.content_safety ? "on" : "off"}
+        </span>
+      )}
     </div>
   );
 }

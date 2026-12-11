@@ -25,6 +25,7 @@ from app.services import latency
 from app.services.api_clients import ApiClientStore, PostgresApiClientStore
 from app.services.auth_store import AuthStore, InMemoryAuthStore, PostgresAuthStore
 from app.services.azure_auth import build_async_credential
+from app.services.content_safety import AzureContentSafety, ContentSafetyChecker
 from app.services.conversation import ConversationService
 from app.services.customer_repository import load_customers
 from app.services.database import (
@@ -41,7 +42,7 @@ from app.services.transcript_storage import (
     InMemoryTranscriptStorage,
     TranscriptStorage,
 )
-from app.services.voice_agent import AgentConnector, FoundryAgentConnector
+from app.services.voice_agent import AgentConnector, build_connector
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -77,6 +78,31 @@ _UUID_RE = re.compile(
 )
 
 
+def build_content_safety(settings: Settings) -> ContentSafetyChecker | None:
+    """Azure AI Content Safety, when CONTENT_SAFETY_ENDPOINT is set."""
+    if not settings.content_safety_endpoint:
+        logger.warning(
+            "CONTENT_SAFETY_ENDPOINT is not set: no Prompt Shields or harm-category "
+            "checks (the built-in rule checks still run)"
+        )
+        return None
+    key = settings.content_safety_key
+    logger.info(
+        "Content Safety checks on (%s, %s)",
+        settings.content_safety_endpoint,
+        "resource key"
+        if key is not None
+        else f"Azure sign-in: {settings.azure_auth_method}",
+    )
+    return AzureContentSafety(
+        settings.content_safety_endpoint,
+        key=key.get_secret_value() if key is not None else None,
+        credential=None if key is not None else build_async_credential(settings),
+        severity_threshold=settings.content_safety_severity_threshold,
+        timeout_seconds=settings.content_safety_timeout_seconds,
+    )
+
+
 def build_agent_connector(settings: Settings) -> AgentConnector | None:
     if not settings.agent_configured:
         logger.warning(
@@ -84,11 +110,14 @@ def build_agent_connector(settings: Settings) -> AgentConnector | None:
         )
         return None
     logger.info("Azure sign-in method: %s", settings.azure_auth_method)
-    return FoundryAgentConnector(
-        project_endpoint=settings.azure_ai_project_endpoint or "",
-        agent_name=settings.azure_ai_agent_name or "",
-        credential_factory=lambda: build_async_credential(settings),
-    )
+    if settings.uses_model:
+        logger.info(
+            "Voice: model %s through the Voice Live API (no Foundry agent)",
+            settings.azure_ai_model,
+        )
+    else:
+        logger.info("Voice: Foundry agent %s", settings.azure_ai_agent_name)
+    return build_connector(settings)
 
 
 async def build_transcript_storage(
@@ -152,6 +181,7 @@ def create_app(
     database: PostgresStore | None | object = _FROM_SETTINGS,
     auth_store: AuthStore | None = None,
     api_clients: ApiClientStore | None = None,
+    content_safety: ContentSafetyChecker | None | object = _FROM_SETTINGS,
 ) -> FastAPI:
     """Build the app. Tests inject `storage`, `connector`, `today` and `database`.
 
@@ -205,8 +235,16 @@ def create_app(
             if connector is _FROM_SETTINGS
             else connector
         )
+        safety: ContentSafetyChecker | None = (
+            build_content_safety(settings)
+            if content_safety is _FROM_SETTINGS
+            else content_safety  # type: ignore[assignment]
+        )
         business_tz = ZoneInfo(settings.business_timezone)
-        manager = SessionManager(customers, transcript_storage, **manager_options)
+        business_today = today or (lambda: datetime.now(business_tz).date())
+        manager = SessionManager(
+            customers, transcript_storage, today=business_today, **manager_options
+        )
         live_writer: LiveTranscriptWriter | None = None
         if db is not None:
             # Turns are saved to call_transcripts as they happen, not only at the end.
@@ -219,8 +257,13 @@ def create_app(
             manager,
             agent_connector,  # type: ignore[arg-type]
             organization=settings.agent_organization_name,
-            today=today or (lambda: datetime.now(business_tz).date()),
+            today=business_today,
             timeout_seconds=settings.azure_ai_agent_timeout_seconds,
+            max_call_seconds=settings.call_max_duration_seconds,
+            max_customer_turns=settings.call_max_customer_turns,
+            wrap_up_seconds=settings.call_wrap_up_seconds,
+            idle_close_seconds=settings.voice_idle_close_seconds,
+            content_safety=safety,
         )
 
         # Read-only async reader for the live monitoring pages (needs the database).
@@ -260,6 +303,8 @@ def create_app(
         if live_writer is not None:
             await live_writer.aclose()
         await conversation.close_all()
+        if safety is not None:
+            await safety.aclose()
         if agent_connector is not None:
             await agent_connector.aclose()  # type: ignore[union-attr]
         await transcript_storage.close()
@@ -364,6 +409,7 @@ def create_app(
             "agent_configured": state.conversation_service.configured,
             "transcript_storage": state.session_manager.storage_kind,
             "customer_source": "postgres" if state.database is not None else "json",
+            "content_safety": state.conversation_service.content_safety_enabled,
         }
 
     return app

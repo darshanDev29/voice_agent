@@ -1,4 +1,4 @@
-"""Verify the connection to the existing Foundry voice agent, using the app's own code path.
+"""Verify the connection to the Foundry voice agent or model, using the app's own code path.
 
 Usage (from backend/, venv active, .env filled in, after `az login`):
     python -m scripts.verify_agent
@@ -6,7 +6,8 @@ Usage (from backend/, venv active, .env filled in, after `az login`):
     python -m scripts.verify_agent --print-tool      # JSON for the record_outcome tool
 
 Steps:
-  1. Connect to the agent by name (Entra ID via DefaultAzureCredential).
+  1. Connect: to AZURE_AI_MODEL through Voice Live when it is set, otherwise to
+     the agent by name (Entra ID, see AZURE_AUTH_METHOD).
   2. Print what the session reports: model, output modalities, tools.
   3. Add the first JSON customer's context and ask for the opening line.
   4. Optionally send one typed customer reply and print any outcome tool call.
@@ -25,19 +26,28 @@ from app.services.agent_prompt import (
     RECORD_OUTCOME_TOOL_NAME,
     build_session_context,
 )
-from app.services.azure_auth import build_async_credential
 from app.services.customer_repository import load_customers
 from app.services.outcome_validation import validate_outcome_arguments
-from app.services.voice_agent import AgentError, FoundryAgentConnector, LiveAgentSession
+from app.services.voice_agent import AgentError, LiveAgentSession, build_connector
 
 
 async def main(say: str | None) -> int:
     settings = get_settings()
     print("Configuration")
     print(f"  project endpoint : {settings.azure_ai_project_endpoint or '(not set)'}")
-    print(f"  agent name       : {settings.azure_ai_agent_name or '(not set)'}")
+    if settings.uses_model:
+        print("  mode             : model (Voice Live), no agent")
+        print(f"  model            : {settings.azure_ai_model}")
+        voice, voice_type = settings.model_voice
+        print(f"  voice            : {voice} ({voice_type})")
+    else:
+        print("  mode             : Foundry agent")
+        print(f"  agent name       : {settings.azure_ai_agent_name or '(not set)'}")
     if not settings.agent_configured:
-        print("\n[FAIL] Set AZURE_AI_PROJECT_ENDPOINT and AZURE_AI_AGENT_NAME in .env")
+        print(
+            "\n[FAIL] Set AZURE_AI_PROJECT_ENDPOINT and AZURE_AI_AGENT_NAME "
+            "(or AZURE_AI_MODEL) in .env"
+        )
         return 1
 
     customer = (await load_customers(settings.customers_json_path))[0]
@@ -58,11 +68,7 @@ async def main(say: str | None) -> int:
         )
         return json.dumps({"recorded": result.ok, "error": result.error})
 
-    connector = FoundryAgentConnector(
-        project_endpoint=settings.azure_ai_project_endpoint or "",
-        agent_name=settings.azure_ai_agent_name or "",
-        credential_factory=lambda: build_async_credential(settings),
-    )
+    connector = build_connector(settings)
     session = LiveAgentSession(
         connector.connect,
         context=build_session_context(
@@ -97,11 +103,18 @@ async def main(say: str | None) -> int:
         else:
             print('\n[3/3] Skipped (pass --say "..." to test a customer reply)')
     except AgentError as exc:
-        print(
-            f"\n[FAIL] {exc}\n\nChecks: `az login` with the right tenant; your account has "
-            "access to the Foundry project (e.g. Azure AI User role); the agent name is "
-            "correct and the agent is a voice agent."
-        )
+        if settings.uses_model:
+            checks = (
+                "the signed-in identity has the 'Cognitive Services User' role on the "
+                "Foundry resource; AZURE_AI_MODEL is a Voice Live model available in the "
+                "resource's region; the voice and transcription settings are valid."
+            )
+        else:
+            checks = (
+                "your account has access to the Foundry project (e.g. Azure AI User "
+                "role); the agent name is correct and the agent is a voice agent."
+            )
+        print(f"\n[FAIL] {exc}\n\nChecks: sign-in (AZURE_AUTH_METHOD) with the right tenant; {checks}")
         return 1
     finally:
         await session.close()
@@ -109,7 +122,8 @@ async def main(say: str | None) -> int:
 
     for line in tool_calls:
         print(f"  Tool call: {line}")
-    print("\n[OK] Connected to the Foundry voice agent and received replies.")
+    target = f"model {settings.azure_ai_model}" if settings.uses_model else "Foundry voice agent"
+    print(f"\n[OK] Connected to the {target} and received replies.")
     return 0
 
 

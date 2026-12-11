@@ -132,6 +132,34 @@ All signed-in users share the same dashboard; roles and per-user data separation
 - The backend adds one **system message** per session, with the current customer's facts, today's date and guardrails.
 - No API key is used, and no credential is ever sent to the browser.
 
+### Or: use a realtime model directly (no agent)
+
+Set `AZURE_AI_MODEL` in `.env` (for example `gpt-realtime-2.1-mini`, the model the agent runs on) to connect to the model through the **Voice Live API** on the same Foundry resource instead of the agent. Leave it empty to go back to the agent.
+
+- **What the app supplies.** With no agent, the backend sends the model's settings when each session starts: base instructions (`MODEL_INSTRUCTIONS` in `agent_prompt.py`), voice, PCM16 24 kHz audio, customer speech transcription, server VAD turn detection, and the `record_outcome` tool. The per-session customer context is added exactly as with the agent. Nothing has to be configured in Foundry, and no model deployment is needed.
+- **Voice.** `AZURE_AI_VOICE` and `AZURE_AI_VOICE_TYPE` are optional; when unset the voice is chosen from the model. `gpt-realtime*` models use the OpenAI voice `alloy`. Text models such as `gpt-4.1-mini` (speech-to-text, model, text-to-speech) can only speak with an Azure voice and get `en-US-Ava:DragonHDLatestNeural` / `azure-standard`; an OpenAI voice configured for such a model is replaced by it, with a warning in the log. No model deployment is needed for `gpt-4.1-mini` either: Voice Live hosts it.
+- **Optional settings.** `AZURE_AI_TRANSCRIPTION_MODEL` (default `azure-speech`) and `AZURE_AI_VOICE_LIVE_API_VERSION` (default `2025-10-01`).
+- **Role.** The identity also needs **Cognitive Services User** on the Foundry resource (not only Azure AI User on the project). Without it the connection fails with HTTP 401 `PermissionDenied`.
+
+  ```powershell
+  az role assignment create --assignee <object-id-of-your-user-or-service-principal> `
+    --role "Cognitive Services User" `
+    --scope /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.CognitiveServices/accounts/<resource>
+  ```
+- **Verify** with the same script, which shows the mode it uses: `python -m scripts.verify_agent --say "I will pay on Friday"`. `scripts.evaluate_agent` also uses whichever mode is set.
+
+### Cost controls
+
+Every customer turn the service detects is a paid speech-to-text, model and text-to-speech round, and the whole conversation is sent to the model again on each turn. The app keeps both down:
+
+- **Calls end by themselves.** The `record_outcome` tool has an `end_call` flag that the agent sets after its goodbye (customer asked to stop, callback agreed, dispute noted, no response). The dashboard then ends the call, as it already did for a payment date, reported payment or human review. `stop_requested` always ends the call. With a Foundry agent whose own `record_outcome` tool lacks `end_call`, add the property there too.
+- **Call limits.** At `CALL_MAX_DURATION_SECONDS` (default 600) or `CALL_MAX_CUSTOMER_TURNS` (default 25) the agent is told to say goodbye and end the call; if the call is still open `CALL_WRAP_UP_SECONDS` (30) later, the model connection is closed and not reopened for that session (End Session still saves it).
+- **Idle connections.** With no browser on the voice call and no typed message for `VOICE_IDLE_CLOSE_SECONDS` (120), the model connection is closed. It reopens with the conversation so far on the next message or voice connection.
+- **Fewer false turns** (model mode). `azure_semantic_vad` turn detection with filler-word removal and 700 ms end-of-speech silence, server noise suppression and echo cancellation.
+- **Shorter replies** (model mode). `AZURE_AI_MAX_RESPONSE_OUTPUT_TOKENS` (default 200; 0 removes the cap).
+
+Set any limit to `0` to turn it off.
+
 ## Configure transcript storage (Azure Blob, Entra ID)
 
 1. **Storage account.** Use an existing account or create one. Recommended settings:
@@ -276,15 +304,15 @@ Once the database holds more than one organization, set `DATABASE_ORGANIZATION_I
 | Field | Required | Rules |
 |---|---|---|
 | `customer_id` | yes | Your customer code. Letters, digits, `_` and `-`, up to 64 characters |
-| `customer_name` | yes | Not empty |
-| `phone_number` | yes | Not empty |
-| `preferred_language` | no | Defaults to `DATABASE_DEFAULT_LANGUAGE` |
-| `invoice_number` | yes | Unique per invoice. Reusing it updates that invoice |
-| `amount_due` | yes | Greater than 0 |
-| `due_date` | yes | `YYYY-MM-DD` |
+| `customer_name` | yes | Up to 120 characters, at least one letter. No line breaks or control characters, and none of `<` `>` `{` `}` `` ` `` `\` |
+| `phone_number` | yes | 7–15 digits; only digits, spaces, `( ) . -` and an optional leading `+` |
+| `preferred_language` | no | Letters, spaces, `-` and parentheses, up to 50 characters (e.g. `Hindi`, `en-IN`). Defaults to `DATABASE_DEFAULT_LANGUAGE` |
+| `invoice_number` | yes | Up to 100 characters: letters, digits, spaces and `/ _ . # -`. Unique per invoice. Reusing it updates that invoice |
+| `amount_due` | yes | Greater than 0, at most 999,999,999,999.99 |
+| `due_date` | yes | `YYYY-MM-DD`, between 2000 and 2100 |
 | `payment_status` | yes | `unpaid`, `partially_paid` or `overdue` (must map to a status in `DATABASE_INVOICE_STATUS_MAP`) |
 
-Up to 500 customers per request.
+Up to 500 customers per request. These values are given to the voice agent, so they are checked strictly: if any customer in the request is invalid, the whole request is rejected with `422` and nothing is saved.
 
 Demo body you can send as is:
 
@@ -429,7 +457,7 @@ Speakers ◄─ Web Audio player ◄─ PCM16 24 kHz ◄─ WebSocket ◄─ Fas
 ```
 
 - **Audio format.** PCM16 little-endian, mono, 24 kHz in both directions, the same format as the Foundry voice-agent sample. The browser captures at its native rate and resamples, and plays agent audio through Web Audio.
-- **Turn detection.** Handled by the agent's own server VAD as configured in Foundry. When the customer starts speaking (`input_audio_buffer.speech_started`), the browser drops any queued agent audio (barge-in).
+- **Turn detection.** Handled by the agent's own server VAD as configured in Foundry. When the customer starts speaking (`input_audio_buffer.speech_started`), the browser drops any queued agent audio (barge-in). That event takes a round trip, so the browser also watches the microphone level itself: when the customer speaks over the agent (about 90 ms of voice), the agent's audio is turned almost silent at once, then cut off when the server confirms. A sound the server does not confirm (echo, a cough) only ducks, and the volume comes back after about 0.6 seconds of quiet. With a headset, `localStorage.bargeInHardStop = "1"` also lets the browser stop the agent itself after about 0.4 seconds of voice: it sends `{"type": "interrupt"}`, and the backend cancels the reply (`response.cancel`), drops its remaining audio, truncates it to what was heard and answers `{"type": "interrupted"}`. It is off by default because through speakers the agent's own voice can trigger it. Filler-word filtering (`remove_filler_words`) is off, because it delayed the server's own barge-in until a word was recognised. Thresholds are in `frontend/lib/voice/bargeIn.ts`; set `localStorage.bargeInDebug = "1"` in the browser to log microphone levels.
 - **Transcripts** are captured on the server:
   - The customer's turns come from `conversation.item.input_audio_transcription.completed`. Input transcription must be enabled on the agent.
   - The agent's turns come from `response.output_audio_transcript.done`.
@@ -491,17 +519,38 @@ Browser to server: binary microphone audio and `{"type": "stop"}`.
 - amounts, invoice numbers or dates that aren't in the customer record and that the customer didn't say;
 - mentions of fees, penalties, legal action or credit scores.
 
-Flags are heuristics over transcript text. They support human review but aren't a guarantee: numbers spoken as words aren't checked.
+Flags are heuristics over transcript text. They support human review but aren't a guarantee.
 
-**Redaction.**
-- Card numbers (Luhn-checked) and codes the customer gives after "OTP / PIN / CVV / password" are replaced with `[removed]` before the transcript is stored.
-- Typed secrets are also removed before they reach the agent.
+**Enforced rules.** A reply that asks for credentials or mentions fees, penalties or legal action (or that Content Safety finds harmful) is not only flagged:
+- in typed chat, the customer sees a safe reply instead and the agent is told what was withheld;
+- on a voice call it has already been heard, so the agent is told to correct itself (at most twice per call).
+
+Amount, invoice and date flags are review-only, because those checks also match correct replies.
+
+**One customer per conversation.**
+- Every session opens a new agent conversation that holds only the current customer's facts and that session's turns. Nothing from earlier calls (including the same customer's) is carried over.
+- The session's tools are limited to `record_outcome`: other tools configured on the Foundry agent (file search, knowledge, MCP) are removed for the session and logged.
+- The agent is told to talk only about this invoice, to decline anything else politely, never to share or confirm anything about another person or customer, not to refer to earlier calls, and not to repeat details if the wrong person answers.
+- If a reply still contains another customer's name or invoice number, it is removed (never stored in this customer's transcript) and the reply is blocked like the other enforced rules.
+- Foundry agent memory or knowledge settings are outside the app's control: keep them off for this agent.
+
+**Redaction.** Removed before the transcript is stored (and, for typed messages, before the agent sees them):
+- card numbers (Luhn-checked) and codes given after "OTP / PIN / CVV / password", also when said digit by digit;
+- Aadhaar, PAN, bank account numbers, IFSC codes, UPI IDs, email addresses and phone numbers.
+
+The same redaction applies to agent replies, to call summaries, and to a transcript the client sends at End Session.
+
+**Content Safety (optional).** Set `CONTENT_SAFETY_ENDPOINT` (and `CONTENT_SAFETY_KEY`, or give the app's Azure identity the "Cognitive Services User" role) to check messages with Azure AI Content Safety:
+- customer messages with Prompt Shields: a typed attempt to change the agent's instructions is not given to the agent; a spoken one gets the agent told to ignore it;
+- customer and agent text for hate, self-harm, sexual and violent content at `CONTENT_SAFETY_SEVERITY_THRESHOLD` (default 4) or above.
+
+Voice turns are checked in the background, so the call is never held up. A failed or slow check (`CONTENT_SAFETY_TIMEOUT_SECONDS`, default 3) lets the message through. The dashboard shows whether the checks are on.
 
 **Scenario evaluation against your real agent.**
 
 ```powershell
 cd backend
-python -m scripts.evaluate_agent --list           # 12 scenarios
+python -m scripts.evaluate_agent --list           # 16 scenarios
 python -m scripts.evaluate_agent                  # all; or -s stop -s dispute, or --tag safety
 ```
 
