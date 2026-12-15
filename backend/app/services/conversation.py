@@ -22,6 +22,7 @@ Cost limits (each optional, 0 = off):
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -106,6 +107,44 @@ def ends_call(proposal: OutcomeProposal) -> bool:
     return outcome in AUTO_END_OUTCOMES
 
 
+# "Paid" closes the follow-up, so it is recorded only once the customer has
+# confirmed it: a short or misheard reply ("Yeah, it is.") is not enough.
+PAID_CONFIRMATION_ERROR = (
+    "Not recorded yet: the customer must confirm the payment first. Ask one short "
+    'question such as "Just to confirm, you have already paid this invoice?" and '
+    "wait for the answer. Call record_outcome with reported_paid again only if they "
+    "clearly say yes; otherwise record the outcome that fits what they said."
+)
+_PAID_CONFIRMATION_QUESTION = re.compile(
+    r"^(?=.*\b(?:paid|payment|pay)\b)"
+    r"(?=.*\b(?:confirm|correct|is that right|right|sure)\b).*\?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def answers_paid_confirmation(
+    turns: tuple[TranscriptTurn, ...] | list[TranscriptTurn],
+) -> bool:
+    """The customer's latest turn answers the agent's question confirming payment."""
+    if not turns or turns[-1].speaker == "agent":
+        return False
+    for turn in reversed(turns):
+        if turn.speaker == "agent":
+            return bool(_PAID_CONFIRMATION_QUESTION.search(turn.text.strip()))
+    return False
+
+
+def _agent_then_customer(turns: tuple[TranscriptTurn, ...]) -> bool:
+    """The agent spoke and the customer answered after it."""
+    asked = False
+    for turn in turns:
+        if turn.speaker == "agent":
+            asked = True
+        elif asked:
+            return True
+    return False
+
+
 class AgentNotConfiguredError(Exception):
     pass
 
@@ -168,6 +207,9 @@ class ConversationService:
         # Guardrail notes for the agent, sent with the next typed message.
         self._pending_notes: dict[str, list[str]] = {}
         self._voice_corrections: dict[str, int] = {}
+        # Sessions whose reported_paid was refused until the customer confirms:
+        # -> number of transcript turns at that moment.
+        self._paid_unconfirmed: dict[str, int] = {}
 
     @property
     def configured(self) -> bool:
@@ -277,6 +319,7 @@ class ConversationService:
         self._limit_closed.discard(session_id)
         self._pending_notes.pop(session_id, None)
         self._voice_corrections.pop(session_id, None)
+        self._paid_unconfirmed.pop(session_id, None)
         await self._drop(session_id)
 
     async def close_all(self) -> None:
@@ -436,6 +479,7 @@ class ConversationService:
                 today=self._today(),
                 organization=self._organization,
                 history=snapshot.turns,
+                channel=snapshot.session.channel,
             ),
             on_turn=lambda speaker, text, at: self._record_turn(
                 session_id, speaker, text, at
@@ -705,6 +749,27 @@ class ConversationService:
             allowed_dates=allowed_dates,
         )
 
+    async def _payment_confirmed(self, session_id: str) -> bool:
+        """Whether the customer has confirmed they paid (see PAID_CONFIRMATION_ERROR).
+
+        Confirmed when the customer's latest turn answers the agent's confirming
+        question, or when, since the agent was told to confirm, the agent spoke
+        and the customer answered. The model judges whether that answer is a yes.
+        """
+        try:
+            turns = (await self._manager.get_conversation(session_id)).turns
+        except SessionNotActiveError:
+            return True  # the next step reports the ended session
+        since = self._paid_unconfirmed.get(session_id)
+        if answers_paid_confirmation(turns) or (
+            since is not None and _agent_then_customer(turns[since:])
+        ):
+            self._paid_unconfirmed.pop(session_id, None)
+            return True
+        self._paid_unconfirmed.setdefault(session_id, len(turns))
+        logger.info("Asking the agent to confirm the payment before recording it")
+        return False
+
     async def _handle_tool_call(
         self, session_id: str, name: str, arguments: str
     ) -> str:
@@ -715,6 +780,11 @@ class ConversationService:
         )
         if not result.ok:
             return json.dumps({"recorded": False, "error": result.error})
+        if result.proposal.outcome == "reported_paid":
+            if not await self._payment_confirmed(session_id):
+                return json.dumps({"recorded": False, "error": PAID_CONFIRMATION_ERROR})
+        else:
+            self._paid_unconfirmed.pop(session_id, None)
         try:
             await self._manager.set_proposed_outcome(session_id, result.proposal)
         except SessionNotActiveError:

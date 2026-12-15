@@ -1,5 +1,5 @@
 import { formatDate, humanize } from "@/lib/format";
-import type { OutcomeProposal, ReviewFlag, UiSessionStatus } from "@/lib/types";
+import type { OutcomeProposal, PhoneCall, ReviewFlag, UiSessionStatus } from "@/lib/types";
 
 import { ReviewFlags } from "./ReviewFlags";
 import { SessionTimer } from "./SessionTimer";
@@ -13,7 +13,7 @@ const STATUS_LABEL: Record<UiSessionStatus, string> = {
   failed: "Failed",
 };
 
-export type SessionMode = "voice" | "text" | null;
+export type SessionMode = "voice" | "text" | "phone" | null;
 
 export interface AudioState {
   muted: boolean;
@@ -34,10 +34,22 @@ interface Props {
   flags?: ReviewFlag[];
   startedAt?: string | null;
   error: string | null;
+  /** 3CX is configured: offer "Call by phone". */
+  phoneEnabled?: boolean;
+  /** The phone call in progress (mode "phone"). */
+  phoneCall?: PhoneCall | null;
   onStart: () => void;
+  onStartPhone?: () => void;
   onStartTyped: () => void;
   onEnd: () => void;
   onToggleMute: () => void;
+}
+
+function phoneLabel(call: PhoneCall | null | undefined, status: UiSessionStatus): string {
+  if (!call) return status === "connecting" ? "Placing the call…" : "Starting…";
+  if (status === "ending" || call.state === "ended") return "Hanging up…";
+  if (call.state === "dialing") return `Ringing ${call.number}…`;
+  return `Connected to ${call.number}`;
 }
 
 function micLabel(status: UiSessionStatus, mode: SessionMode, audio: AudioState): string {
@@ -62,12 +74,16 @@ export function VoiceSessionPanel({
   flags = [],
   startedAt = null,
   error,
+  phoneEnabled = false,
+  phoneCall = null,
   onStart,
+  onStartPhone,
   onStartTyped,
   onEnd,
   onToggleMute,
 }: Props) {
   const voiceLive = mode === "voice" && status === "active";
+  const phoneLive = mode === "phone" && phoneCall?.state === "connected";
   return (
     <section className="card session" aria-label="Agent session">
       <div className="session-header">
@@ -78,7 +94,7 @@ export function VoiceSessionPanel({
       </div>
 
       <div
-        className={`orb ${voiceLive && !audio.muted ? (audio.userSpeaking || audio.agentSpeaking ? "orb-speaking" : "orb-live") : mode === "text" && status === "active" ? "orb-text" : ""}`}
+        className={`orb ${voiceLive && !audio.muted ? (audio.userSpeaking || audio.agentSpeaking ? "orb-speaking" : "orb-live") : phoneLive ? "orb-live" : (mode === "text" || mode === "phone") && status === "active" ? "orb-text" : ""}`}
         aria-hidden="true"
       >
         <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -91,8 +107,19 @@ export function VoiceSessionPanel({
         <button type="button" className="btn btn-primary" onClick={onStart} disabled={!canStart}>
           Start Agent
         </button>
+        {phoneEnabled && onStartPhone && (
+          <button
+            type="button"
+            className="btn"
+            onClick={onStartPhone}
+            disabled={!canStart}
+            title="The agent phones the current customer through 3CX"
+          >
+            Call by phone
+          </button>
+        )}
         <button type="button" className="btn btn-danger" onClick={onEnd} disabled={!canEnd}>
-          {endLabel}
+          {mode === "phone" ? "Hang up" : endLabel}
         </button>
         {voiceLive && (
           <button type="button" className="btn" onClick={onToggleMute} aria-pressed={audio.muted}>
@@ -103,10 +130,17 @@ export function VoiceSessionPanel({
 
       {startedAt && <SessionTimer startedAt={startedAt} />}
 
-      <p className="mic-state small" data-testid="mic-state">
-        <span className={`mic-dot ${voiceLive && !audio.muted ? "mic-dot-live" : ""}`} aria-hidden />
-        Microphone: {micLabel(status, mode, audio)}
-      </p>
+      {mode === "phone" ? (
+        <p className="mic-state small" data-testid="phone-state">
+          <span className={`mic-dot ${phoneLive ? "mic-dot-live" : ""}`} aria-hidden />
+          Phone: {phoneLabel(phoneCall, status)}
+        </p>
+      ) : (
+        <p className="mic-state small" data-testid="mic-state">
+          <span className={`mic-dot ${voiceLive && !audio.muted ? "mic-dot-live" : ""}`} aria-hidden />
+          Microphone: {micLabel(status, mode, audio)}
+        </p>
+      )}
 
       {proposal && (
         <p className="proposal" data-testid="proposed-outcome">

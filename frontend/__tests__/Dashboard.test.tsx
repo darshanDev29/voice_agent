@@ -4,7 +4,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Dashboard } from "@/components/Dashboard";
 import { ApiError } from "@/lib/api";
-import type { ChatResponse, Customer, QueueState, SessionRecord, TranscriptTurn } from "@/lib/types";
+import type {
+  ChatResponse,
+  Customer,
+  PhoneCall,
+  QueueState,
+  SessionRecord,
+  TranscriptTurn,
+} from "@/lib/types";
 import type { TranscriptUpdate, VoiceCallbacks } from "@/lib/voice/voiceSession";
 
 const { mockApi, mockVoice } = vi.hoisted(() => {
@@ -38,6 +45,10 @@ const { mockApi, mockVoice } = vi.hoisted(() => {
       finalizeSession: vi.fn(),
       getTranscript: vi.fn(),
       resetQueue: vi.fn(),
+      listSessions: vi.fn(),
+      startPhoneCall: vi.fn(),
+      getPhoneCall: vi.fn(),
+      hangUpPhoneCall: vi.fn(),
     },
     mockVoice: { instances, control, FakeVoiceSession, requestMicrophone: vi.fn() },
   };
@@ -148,7 +159,34 @@ beforeEach(() => {
   mockVoice.control.connectError = null;
   mockVoice.requestMicrophone.mockResolvedValue(fakeStream);
   mockApi.getHealth.mockResolvedValue({ status: "ok", agent_configured: true, transcript_storage: "azure_blob" });
+  mockApi.getPhoneCall.mockRejectedValue(new ApiError(404, "Phone call not found"));
 });
+
+function phoneCall(state: PhoneCall["state"], overrides: Partial<PhoneCall> = {}): PhoneCall {
+  return {
+    session_id: "session_0",
+    customer_id: "cust_1",
+    number: "***001",
+    state,
+    started_at: "2026-11-16T10:00:00Z",
+    answered_at: state === "dialing" ? null : "2026-11-16T10:00:05Z",
+    ended_at: state === "ended" ? "2026-11-16T10:02:00Z" : null,
+    end_reason: null,
+    transcript: [],
+    proposed_outcome: null,
+    review_flags: [],
+    ...overrides,
+  };
+}
+
+const PHONE_HEALTH = {
+  status: "ok",
+  agent_configured: true,
+  transcript_storage: "azure_blob",
+  phone_calls: true,
+};
+// The dashboard polls a phone call once a second.
+const POLL = { timeout: 4000 };
 
 describe("Dashboard", () => {
   it("renders the first customer with sequence progress and no customer picker", async () => {
@@ -393,6 +431,121 @@ describe("Dashboard", () => {
     expect(await screen.findByText("All 3 customers completed")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "All customers completed" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Start Agent" })).toBeDisabled();
+  });
+
+  it("offers Call by phone only when 3CX is configured", async () => {
+    mockApi.getQueue.mockResolvedValue(queueAt(0));
+    render(<Dashboard />);
+    expect(await screen.findByRole("button", { name: "Start Agent" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Call by phone" })).toBeNull();
+  });
+
+  it("phones the current customer, shows the live call, and moves on when it ends", async () => {
+    const user = userEvent.setup();
+    mockApi.getHealth.mockResolvedValue(PHONE_HEALTH);
+    mockApi.getQueue.mockResolvedValueOnce(queueAt(0)).mockResolvedValue(queueAt(1));
+    mockApi.startPhoneCall.mockResolvedValue(phoneCall("dialing"));
+    mockApi.getPhoneCall
+      .mockResolvedValueOnce(phoneCall("dialing"))
+      .mockResolvedValueOnce(
+        phoneCall("connected", {
+          transcript: [OPENING, turn("user", "Yes, I will pay on Friday", 2)],
+          proposed_outcome: PROMISE,
+        }),
+      )
+      .mockResolvedValue(phoneCall("ended", { end_reason: "the agent finished the call" }));
+    mockApi.listSessions.mockResolvedValue([
+      session(0, {
+        status: "completed",
+        channel: "phone",
+        outcome: "payment_promised",
+        promised_payment_date: "2026-11-20",
+      }),
+    ]);
+
+    render(<Dashboard />);
+    await user.click(await screen.findByRole("button", { name: "Call by phone" }));
+
+    expect(mockApi.startPhoneCall).toHaveBeenCalledWith("cust_1");
+    expect(mockVoice.requestMicrophone).not.toHaveBeenCalled(); // no browser microphone
+    expect(await screen.findByTestId("phone-state")).toHaveTextContent("Ringing ***001");
+    expect(screen.getByRole("button", { name: "Hang up" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Call by phone" })).toBeDisabled();
+
+    expect(await screen.findByText("Yes, I will pay on Friday", {}, POLL)).toBeInTheDocument();
+    expect(screen.getByTestId("phone-state")).toHaveTextContent("Connected to ***001");
+    expect(screen.getByTestId("proposed-outcome")).toHaveTextContent("Payment promised");
+
+    // The backend ends and saves the call; the dashboard shows the next customer.
+    expect(await screen.findByText("Customer 2 of 3", {}, POLL)).toBeInTheDocument();
+    expect(screen.getByTestId("session-status")).toHaveTextContent("Completed");
+    expect(screen.queryByTestId("phone-state")).toBeNull();
+    expect(mockApi.finalizeSession).not.toHaveBeenCalled(); // saved by the backend
+    expect(mockApi.startPhoneCall).toHaveBeenCalledTimes(1); // no automatic next call
+  });
+
+  it("hangs up the phone call from the dashboard", async () => {
+    const user = userEvent.setup();
+    mockApi.getHealth.mockResolvedValue(PHONE_HEALTH);
+    mockApi.getQueue.mockResolvedValue(queueAt(0));
+    mockApi.startPhoneCall.mockResolvedValue(phoneCall("dialing"));
+    mockApi.getPhoneCall.mockResolvedValue(phoneCall("connected"));
+    mockApi.hangUpPhoneCall.mockResolvedValue(phoneCall("connected"));
+
+    render(<Dashboard />);
+    await user.click(await screen.findByRole("button", { name: "Call by phone" }));
+    await user.click(await screen.findByRole("button", { name: "Hang up" }));
+
+    expect(mockApi.hangUpPhoneCall).toHaveBeenCalledWith("session_0");
+    expect(screen.getByTestId("session-status")).toHaveTextContent("Saving transcript");
+  });
+
+  it("keeps the customer and explains an unanswered phone call", async () => {
+    const user = userEvent.setup();
+    mockApi.getHealth.mockResolvedValue(PHONE_HEALTH);
+    mockApi.getQueue.mockResolvedValue(queueAt(0));
+    mockApi.startPhoneCall.mockResolvedValue(phoneCall("dialing"));
+    mockApi.getPhoneCall.mockResolvedValue(
+      phoneCall("ended", { answered_at: null, end_reason: "no answer within 45 seconds" }),
+    );
+    mockApi.listSessions.mockResolvedValue([
+      session(0, { status: "failed", channel: "phone", outcome: "technical_failure" }),
+    ]);
+
+    render(<Dashboard />);
+    await user.click(await screen.findByRole("button", { name: "Call by phone" }));
+
+    expect(await screen.findByRole("alert", {}, POLL)).toHaveTextContent(
+      "no answer within 45 seconds",
+    );
+    expect(screen.getByTestId("session-status")).toHaveTextContent("Failed");
+    expect(screen.getByText("Customer 1 of 3")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Call by phone" })).toBeEnabled();
+  });
+
+  it("shows why a phone call could not be placed", async () => {
+    const user = userEvent.setup();
+    mockApi.getHealth.mockResolvedValue(PHONE_HEALTH);
+    mockApi.getQueue.mockResolvedValue(queueAt(0));
+    mockApi.startPhoneCall.mockRejectedValue(
+      new ApiError(403, "***001 is not in THREECX_ALLOWED_NUMBERS"),
+    );
+
+    render(<Dashboard />);
+    await user.click(await screen.findByRole("button", { name: "Call by phone" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("not in THREECX_ALLOWED_NUMBERS");
+    expect(screen.getByTestId("session-status")).toHaveTextContent("Failed");
+  });
+
+  it("resumes a phone call in progress after reload", async () => {
+    mockApi.getHealth.mockResolvedValue(PHONE_HEALTH);
+    mockApi.getQueue.mockResolvedValue(queueAt(0, "session_0"));
+    mockApi.getPhoneCall.mockResolvedValue(phoneCall("connected"));
+    render(<Dashboard />);
+
+    expect(await screen.findByTestId("phone-state")).toHaveTextContent("Connected to ***001");
+    expect(screen.getByRole("button", { name: "Hang up" })).toBeEnabled();
   });
 
   it("shows a clear error when the backend is unreachable", async () => {

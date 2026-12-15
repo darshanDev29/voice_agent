@@ -15,6 +15,7 @@ import type {
   LatencySummary,
   MonitoringSummary,
   Page,
+  PhoneCall,
   QueueState,
   SessionRecord,
   TranscriptDocument,
@@ -93,6 +94,20 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ text }),
     }),
+
+  /** Phone the current customer through 3CX; the agent talks once they answer. */
+  startPhoneCall: (expectedCustomerId: string) =>
+    request<PhoneCall>("/phone-calls", {
+      method: "POST",
+      body: JSON.stringify({ expected_customer_id: expectedCustomerId }),
+    }),
+
+  /** Call state, with the live transcript while the call is in progress. */
+  getPhoneCall: (sessionId: string) =>
+    request<PhoneCall>(`/phone-calls/${encodeURIComponent(sessionId)}`),
+
+  hangUpPhoneCall: (sessionId: string) =>
+    request<PhoneCall>(`/phone-calls/${encodeURIComponent(sessionId)}/hangup`, { method: "POST" }),
 
   /** Saved transcript, read back from storage (Azure Blob) through the backend. */
   getTranscript: (sessionId: string) =>

@@ -103,6 +103,10 @@ class SessionRecord(BaseModel):
         description="0-based position of the customer in the JSON file"
     )
     status: SessionStatus
+    channel: Literal["browser", "phone"] = Field(
+        default="browser",
+        description='"browser" (dashboard microphone) or "phone" (a real call through 3CX)',
+    )
     started_at: datetime
     ended_at: datetime | None = None
     outcome: SessionOutcome | None = None

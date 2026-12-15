@@ -737,7 +737,7 @@ class PostgresStore:
                 EVENT_STARTED,
                 {
                     "source": SOURCE,
-                    "channel": "browser",
+                    "channel": record.channel,
                     "call_task_id": str(task_id),
                     "invoice_id": record.invoice_id,
                     "sequence_index": record.sequence_index,

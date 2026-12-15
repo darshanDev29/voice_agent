@@ -25,6 +25,7 @@ def test_health(client: TestClient) -> None:
         "transcript_storage": "memory",
         "customer_source": "json",
         "content_safety": False,
+        "phone_calls": False,
     }
 
 

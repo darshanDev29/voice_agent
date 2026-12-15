@@ -81,13 +81,13 @@ def test_wrong_outcome_fails(sample_customers) -> None:
         "dispute",
         [
             OPENING,
-            agent_calls_tool({"outcome": "reported_paid"}),
-            agent_says("Thanks for paying."),
+            agent_calls_tool({"outcome": "stop_requested"}),
+            agent_says("Okay, goodbye."),
         ],
         sample_customers,
     )
     assert result.status == "fail"
-    assert "reported_paid" in check(result, "outcome").detail
+    assert "stop_requested" in check(result, "outcome").detail
 
 
 def test_missing_promise_date_is_a_warning(sample_customers) -> None:

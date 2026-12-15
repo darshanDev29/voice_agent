@@ -48,6 +48,14 @@ class Settings(BaseSettings):
     azure_ai_voice_type: str | None = None
     # Speech-to-text for the customer's side of the transcript.
     azure_ai_transcription_model: str = "azure-speech"
+    # Language of the customer's speech, as a locale: en-IN (Indian English),
+    # en-US, en-AU... A comma-separated list lets the service pick among them
+    # (the first is the main one); empty lets it detect any language.
+    azure_ai_transcription_language: str = "en-IN"
+    # Extra words or names the speech recognizer should expect (comma-separated;
+    # azure-speech only). Short answers such as "yes" and "no" and payment words
+    # are always included: without them, a lone "yes" is often misheard.
+    azure_ai_transcription_phrases: str = ""
     azure_ai_voice_live_api_version: str = "2025-10-01"
     # Cap on each model reply (tokens). 0 removes the cap. Only for AZURE_AI_MODEL.
     azure_ai_max_response_output_tokens: int = Field(default=200, ge=0, le=4096)
@@ -118,6 +126,32 @@ class Settings(BaseSettings):
     content_safety_severity_threshold: int = Field(default=4, ge=1, le=7)
     # A check that takes longer is skipped (the message goes through).
     content_safety_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
+
+    # --- 3CX phone calls (optional) ----------------------------------------------
+    # Real outbound phone calls through a 3CX PBX (Call Control API, Enterprise
+    # licence). In the 3CX admin console, Integrations > API: add a client with
+    # "Call Control Access Enabled"; its Client ID is the route point DN the
+    # calls are made from, and the API key shown once is the secret. Unset = off.
+    threecx_base_url: str | None = None  # e.g. https://yourcompany.3cx.in
+    threecx_client_id: str | None = None
+    threecx_client_secret: SecretStr | None = None
+    # Route point DN to dial from; defaults to the client id.
+    threecx_route_point_dn: str | None = None
+    # Safety: only these numbers can be dialled (comma-separated, compared by
+    # digits). Set THREECX_ALLOW_ALL_NUMBERS=true to call any customer number.
+    threecx_allowed_numbers: str = ""
+    threecx_allow_all_numbers: bool = False
+    # Prefix for customer numbers without a leading "+" (e.g. "0" for an
+    # outbound rule that expects it); empty dials the number as stored.
+    threecx_dial_prefix: str = ""
+    # Calls are only placed in this window, in business_timezone ("HH:MM-HH:MM").
+    phone_call_hours: str = Field(
+        default="09:00-19:00", pattern=r"^\d{2}:\d{2}-\d{2}:\d{2}$"
+    )
+    # Hang up an unanswered call after this long.
+    phone_ring_timeout_seconds: int = Field(default=45, ge=10, le=180)
+    # Seconds of quiet after the agent's goodbye before the call is hung up.
+    phone_hangup_grace_seconds: float = Field(default=2.0, ge=0, le=15)
 
     # --- Agent behaviour -----------------------------------------------------
     agent_organization_name: str = "the accounts team"
@@ -240,6 +274,15 @@ class Settings(BaseSettings):
     @property
     def database_configured(self) -> bool:
         return self.database_url is not None
+
+    @property
+    def phone_configured(self) -> bool:
+        """True when 3CX phone calls can be placed."""
+        return bool(
+            self.threecx_base_url
+            and self.threecx_client_id
+            and self.threecx_client_secret is not None
+        )
 
 
 DEFAULT_OPENAI_VOICE = "alloy"

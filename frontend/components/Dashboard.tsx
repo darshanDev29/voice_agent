@@ -6,6 +6,7 @@ import { api, ApiError } from "@/lib/api";
 import type {
   Health,
   OutcomeProposal,
+  PhoneCall,
   QueueState,
   ReviewFlag,
   TranscriptTurn,
@@ -40,6 +41,8 @@ const AUTO_END_GRACE_MS = 4000;
 const AUTO_OUTCOMES = ["payment_promised", "reported_paid", "needs_human_review", "stop_requested"];
 
 const FOLLOWUP_POLL_MS = 1000;
+// A phone call's state and live transcript are polled this often.
+const PHONE_POLL_MS = 1000;
 // Stop waiting for a follow-up call after this long.
 const FOLLOWUP_MAX_WAIT_MS = 10 * 60 * 1000;
 
@@ -70,6 +73,8 @@ export function Dashboard() {
   // every other queued customer, once the backend adds the follow-up to the queue.
   const [followUpsPending, setFollowUpsPending] = useState(false);
   const [autoNext, setAutoNext] = useState(false);
+  // The phone call in progress (mode "phone"): state and masked number.
+  const [phoneCall, setPhoneCall] = useState<PhoneCall | null>(null);
   // Guards against duplicate End Session events while a finalize is in flight.
   const finalizing = useRef(false);
   // The session agent replies belong to; late events for an ended session are ignored.
@@ -84,10 +89,21 @@ export function Dashboard() {
     setLoadError(null);
     // Resume a session left open (e.g. after a page reload) so it can be ended.
     if (q.active_session_id) {
-      currentSession.current = q.active_session_id;
-      setSessionId(q.active_session_id);
+      const sid = q.active_session_id;
+      currentSession.current = sid;
+      setSessionId(sid);
       setMode("text");
       setStatus("active");
+      // A phone call still in progress: keep following it instead.
+      api.getPhoneCall(sid).then(
+        (call) => {
+          if (currentSession.current !== sid || call.state === "ended") return;
+          setPhoneCall(call);
+          setMode("phone");
+          setStartedAt(call.started_at);
+        },
+        () => {}, // not a phone call (404) or phone calls are off
+      );
     }
   }, []);
 
@@ -127,7 +143,7 @@ export function Dashboard() {
   const canStart = !!customer && !queue?.completed && sessionId === null && !busy;
   const canEnd = sessionId !== null && !busy;
   const showTranscript = sessionId !== null || busy;
-  const canChat = sessionId !== null && !busy;
+  const canChat = sessionId !== null && !busy && mode !== "phone";
 
   const outcomeRecorded =
     !!proposal &&
@@ -187,6 +203,68 @@ export function Dashboard() {
     void startHandler.current(); // resetForNewSession clears autoNext
   }, [autoNext, canStart]);
 
+  // Follow the phone call: its state, then the live transcript, until it ends.
+  const phoneSession = mode === "phone" ? sessionId : null;
+  useEffect(() => {
+    if (!phoneSession) return;
+    let cancelled = false;
+    let inFlight = false;
+    const timer = setInterval(async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const call = await api.getPhoneCall(phoneSession);
+        if (cancelled || currentSession.current !== phoneSession) return;
+        setPhoneCall(call);
+        if (call.state === "ended") {
+          await finishPhoneCall(call);
+        } else if (call.transcript) {
+          setTurns(call.transcript);
+          setProposal(call.proposed_outcome ?? null);
+          setFlags(call.review_flags ?? []);
+        }
+      } catch (err) {
+        if (!cancelled) setError(`Could not read the phone call: ${message(err)}`);
+      } finally {
+        inFlight = false;
+      }
+    }, PHONE_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+    // finishPhoneCall only reads state that changes with the session itself.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phoneSession]);
+
+  /** The backend has saved the ended call: show it as the last session. */
+  async function finishPhoneCall(call: PhoneCall) {
+    const endedCustomer = customer;
+    currentSession.current = null;
+    let failed = false;
+    try {
+      const [q, sessions] = await Promise.all([api.getQueue(), api.listSessions()]);
+      const record = sessions.find((s) => s.session_id === call.session_id);
+      if (record && endedCustomer) setLast({ session: record, customer: endedCustomer });
+      failed = record?.status === "failed";
+      setQueue(q);
+    } catch (err) {
+      setError(`The call ended but the queue could not be refreshed: ${message(err)}`);
+    }
+    setSessionId(null);
+    setStartedAt(null);
+    setFlags([]);
+    setMode(null);
+    setPhoneCall(null);
+    setStatus(failed ? "failed" : "completed");
+    if (failed) {
+      setError(
+        `Phone call not completed (${call.end_reason ?? "unknown reason"}). The same customer ` +
+          "stays current so the call can be retried.",
+      );
+    }
+  }
+
   function applyTranscript(sid: string, update: TranscriptUpdate) {
     if (currentSession.current !== sid) return;
     setTurns(update.transcript);
@@ -243,6 +321,7 @@ export function Dashboard() {
     setFlags([]);
     setStartedAt(null);
     setAudio(SILENT);
+    setPhoneCall(null);
   }
 
   async function handleStart() {
@@ -308,6 +387,38 @@ export function Dashboard() {
     await askAgent(sid, null); // agent speaks first
   }
 
+  async function handleStartPhone() {
+    if (!customer || !canStart) return;
+    resetForNewSession();
+    setStatus("connecting");
+    try {
+      const call = await api.startPhoneCall(customer.customer_id);
+      currentSession.current = call.session_id;
+      setSessionId(call.session_id);
+      setStartedAt(call.started_at);
+      setPhoneCall(call);
+      setMode("phone");
+      setStatus("active");
+    } catch (err) {
+      setStatus("failed");
+      setError(`Could not place the phone call: ${message(err)}`);
+      // 409/502: the queue may have moved, or a failed call was saved.
+      if (err instanceof ApiError && (err.status === 409 || err.status === 502)) void loadQueue();
+    }
+  }
+
+  async function handleHangUp() {
+    if (!sessionId) return;
+    setStatus("ending");
+    setError(null);
+    try {
+      await api.hangUpPhoneCall(sessionId); // the poll sees the call end and saves it
+    } catch (err) {
+      setStatus("active");
+      setError(`Could not hang up: ${message(err)}`);
+    }
+  }
+
   function handleToggleMute() {
     const muted = !audio.muted;
     voice.current?.setMuted(muted);
@@ -315,6 +426,7 @@ export function Dashboard() {
   }
 
   async function handleEnd() {
+    if (mode === "phone") return handleHangUp(); // the backend saves the call
     if (!sessionId || !queue || finalizing.current) return;
     finalizing.current = true;
     const endedCustomer = customer;
@@ -439,7 +551,10 @@ export function Dashboard() {
             flags={flags}
             startedAt={sessionId ? startedAt : null}
             error={error}
+            phoneEnabled={!!health?.phone_calls}
+            phoneCall={phoneCall}
             onStart={() => void handleStart()}
+            onStartPhone={() => void handleStartPhone()}
             onStartTyped={() => void handleStartTyped()}
             onEnd={() => void handleEnd()}
             onToggleMute={handleToggleMute}

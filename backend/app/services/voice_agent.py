@@ -1232,6 +1232,8 @@ def build_connector(settings: Settings) -> AgentConnector:
                 voice=voice,
                 voice_type=voice_type,
                 transcription_model=settings.azure_ai_transcription_model,
+                transcription_language=settings.azure_ai_transcription_language,
+                transcription_phrases=settings.azure_ai_transcription_phrases.split(","),
                 max_response_output_tokens=settings.azure_ai_max_response_output_tokens,
             ),
             api_version=settings.azure_ai_voice_live_api_version,

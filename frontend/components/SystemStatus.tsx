@@ -31,6 +31,7 @@ export function SystemStatus({ health, error }: { health: Health | null; error: 
           Content Safety: {health.content_safety ? "on" : "off"}
         </span>
       )}
+      {health.phone_calls && <span className="chip chip-ok">Phone calls: 3CX</span>}
     </div>
   );
 }

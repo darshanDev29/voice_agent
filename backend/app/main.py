@@ -35,8 +35,10 @@ from app.services.database import (
 )
 from app.services.followup import FollowUpScheduler
 from app.services.monitoring import MonitoringStore
+from app.services.phone_calls import PhoneCallService
 from app.services.principal import Principal
 from app.services.session_manager import SessionManager
+from app.services.threecx import ThreeCXClient
 from app.services.transcript_storage import (
     BlobTranscriptStorage,
     InMemoryTranscriptStorage,
@@ -101,6 +103,30 @@ def build_content_safety(settings: Settings) -> ContentSafetyChecker | None:
         severity_threshold=settings.content_safety_severity_threshold,
         timeout_seconds=settings.content_safety_timeout_seconds,
     )
+
+
+def build_phone_client(settings: Settings) -> ThreeCXClient | None:
+    """The 3CX client, when THREECX_BASE_URL and its credentials are set."""
+    if not settings.phone_configured:
+        logger.info("3CX is not configured: phone calls are off")
+        return None
+    secret = settings.threecx_client_secret
+    assert secret is not None and settings.threecx_base_url and settings.threecx_client_id
+    client = ThreeCXClient(
+        settings.threecx_base_url,
+        client_id=settings.threecx_client_id,
+        client_secret=secret.get_secret_value(),
+        route_point_dn=settings.threecx_route_point_dn,
+    )
+    logger.info(
+        "Phone calls through 3CX at %s from route point %s (%s)",
+        client.base_url,
+        client.dn,
+        "any customer number"
+        if settings.threecx_allow_all_numbers
+        else "allow-listed numbers only",
+    )
+    return client
 
 
 def build_agent_connector(settings: Settings) -> AgentConnector | None:
@@ -182,6 +208,7 @@ def create_app(
     auth_store: AuthStore | None = None,
     api_clients: ApiClientStore | None = None,
     content_safety: ContentSafetyChecker | None | object = _FROM_SETTINGS,
+    phone_client: ThreeCXClient | None | object = _FROM_SETTINGS,
 ) -> FastAPI:
     """Build the app. Tests inject `storage`, `connector`, `today` and `database`.
 
@@ -282,7 +309,24 @@ def create_app(
             poll_seconds=settings.followup_poll_seconds,
         )
 
+        phone_calls = PhoneCallService(
+            build_phone_client(settings)
+            if phone_client is _FROM_SETTINGS
+            else phone_client,  # type: ignore[arg-type]
+            manager,
+            conversation,
+            followups,
+            allowed_numbers=settings.threecx_allowed_numbers,
+            allow_all_numbers=settings.threecx_allow_all_numbers,
+            dial_prefix=settings.threecx_dial_prefix,
+            call_hours=settings.phone_call_hours,
+            business_timezone=business_tz,
+            ring_timeout_seconds=settings.phone_ring_timeout_seconds,
+            hangup_grace_seconds=settings.phone_hangup_grace_seconds,
+        )
+
         app.state.session_manager = manager
+        app.state.phone_calls = phone_calls
         app.state.conversation_service = conversation
         app.state.followup_scheduler = followups
         app.state.monitoring = monitoring
@@ -299,6 +343,7 @@ def create_app(
         yield
         if monitoring is not None:
             await monitoring.aclose()
+        await phone_calls.aclose()  # hang up and save calls still in progress
         await followups.aclose()
         if live_writer is not None:
             await live_writer.aclose()
@@ -410,6 +455,7 @@ def create_app(
             "transcript_storage": state.session_manager.storage_kind,
             "customer_source": "postgres" if state.database is not None else "json",
             "content_safety": state.conversation_service.content_safety_enabled,
+            "phone_calls": state.phone_calls.configured,
         }
 
     return app

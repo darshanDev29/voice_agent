@@ -2,6 +2,7 @@ import type { OutcomeProposal, ReviewFlag, TranscriptTurn } from "@/lib/types";
 
 import { BargeInDetector, DEFAULT_BARGE_IN, HARD_STOP_FRAMES, rmsLevel } from "./bargeIn";
 import { AGENT_SAMPLE_RATE, StreamResampler, floatToPcm16, pcm16ToBytes } from "./pcm";
+import { MicGate } from "./micGate";
 import { PcmPlayer } from "./player";
 
 /**
@@ -104,6 +105,9 @@ export class VoiceSession {
   private dropAudioUntil = 0;
   /** Set localStorage.bargeInDebug = "1" to log microphone levels while the agent talks. */
   private readonly debugBargeIn = readFlag("bargeInDebug");
+  /** Keeps voices from across the room away from the agent (see micGate.ts). */
+  private readonly gate = readFlag("micGateOff") ? null : new MicGate();
+  private readonly debugGate = readFlag("micGateDebug");
   private muted = false;
   private stopped = false;
 
@@ -127,8 +131,9 @@ export class VoiceSession {
     this.source = ctx.createMediaStreamSource(this.stream);
     this.capture = new AudioWorkletNode(ctx, "pcm-capture");
     this.capture.port.onmessage = (event: MessageEvent<Float32Array>) => {
-      this.checkBargeIn(event.data);
-      this.sendAudio(event.data);
+      const frames = this.gateFrame(event.data);
+      this.checkBargeIn(frames[frames.length - 1]);
+      for (const frame of frames) this.sendAudio(frame);
     };
     this.source.connect(this.capture);
     this.capture.connect(ctx.destination); // outputs silence; keeps the node pulled
@@ -235,6 +240,21 @@ export class VoiceSession {
         }
       };
     });
+  }
+
+  /** What to send for one microphone frame: silence unless the person at the microphone speaks. */
+  private gateFrame(frame: Float32Array): Float32Array[] {
+    const gate = this.gate;
+    if (!gate) return [frame];
+    const wasOpen = gate.isOpen;
+    const frames = gate.process(frame, performance.now());
+    if (this.debugGate && (gate.isOpen || wasOpen || rmsLevel(frame) >= gate.threshold / 2)) {
+      console.debug(
+        `[mic-gate] level=${rmsLevel(frame).toFixed(4)} threshold=${gate.threshold.toFixed(4)} ` +
+          `speaker=${gate.speakerLevel.toFixed(4)} ${gate.isOpen ? "OPEN" : "closed"}`,
+      );
+    }
+    return frames;
   }
 
   /** Duck the agent the moment the microphone hears the customer (see bargeIn.ts). */

@@ -62,6 +62,8 @@ export interface SessionRecord {
   invoice_id: string;
   sequence_index: number;
   status: "active" | "completed" | "failed";
+  /** "browser" (dashboard microphone) or "phone" (a real call through 3CX). */
+  channel?: "browser" | "phone";
   started_at: string;
   ended_at: string | null;
   outcome: SessionOutcome | null;
@@ -128,6 +130,25 @@ export interface Health {
   customer_source?: "postgres" | "json";
   /** Azure AI Content Safety checks (Prompt Shields, harm categories) are on. */
   content_safety?: boolean;
+  /** Real phone calls through 3CX are configured. */
+  phone_calls?: boolean;
+}
+
+/** A real phone call through 3CX (GET /api/phone-calls/{session_id}). */
+export interface PhoneCall {
+  session_id: string;
+  customer_id: string;
+  /** Masked to its last 3 digits, e.g. "***001". */
+  number: string;
+  state: "dialing" | "connected" | "ended";
+  started_at: string;
+  answered_at: string | null;
+  ended_at: string | null;
+  end_reason: string | null;
+  /** The conversation so far; empty once the call has ended and been saved. */
+  transcript?: TranscriptTurn[];
+  proposed_outcome?: OutcomeProposal | null;
+  review_flags?: ReviewFlag[];
 }
 
 /** Outcome the model recorded via its tool, already validated by the backend. */

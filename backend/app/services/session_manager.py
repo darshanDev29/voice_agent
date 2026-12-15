@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from typing import Literal
 
 from app.schemas.customer import Customer
 from app.schemas.session import (
@@ -145,9 +146,12 @@ class SessionManager:
             return list(self._sessions.values())
 
     async def start_session(
-        self, expected_customer_id: str | None = None
+        self,
+        expected_customer_id: str | None = None,
+        *,
+        channel: Literal["browser", "phone"] = "browser",
     ) -> SessionRecord:
-        """Start a session for the current customer.
+        """Start a session for the current customer (`channel`: how it is held).
 
         The queue slot is claimed under the lock, the session is persisted via
         `on_session_start` outside it (database I/O), and only then is the
@@ -164,6 +168,7 @@ class SessionManager:
                 invoice_id=customer.invoice.invoice_id,
                 sequence_index=index,
                 status="active",
+                channel=channel,
                 started_at=self._clock(),
             )
 

@@ -1,6 +1,6 @@
 # Privacy, consent and retention review
 
-**Scope:** the browser-based payment follow-up PoC (M1–M5). It uses synthetic data and places no telephone calls.
+**Scope:** the browser-based payment follow-up PoC (M1–M5), plus optional real phone calls through 3CX (M6). Phone calls are off unless 3CX is configured; with them on, the PoC dials real numbers.
 
 This document records what the PoC does today and what must be decided before any **real customer data** is used. It isn't legal advice: review the open items with your legal, compliance and security teams.
 
@@ -75,7 +75,7 @@ Data that the Foundry service itself processes, such as audio, transcription and
 | 8 | **Data subject rights** | Customers may ask for access to, or deletion of, their transcripts | Document how to find a customer's transcripts (blob prefix `{yyyy}/{mm}/{customer_id}/`) and delete them; keep session metadata in a database |
 | 9 | **Session metadata persistence** | In-memory metadata is lost on restart; the blobs remain | Add PostgreSQL (or similar) for session records and the audit trail |
 | 10 | **Access review and monitoring** | No alerting on unusual access | Enable storage diagnostic logs and Defender for Storage; review role assignments periodically |
-| 11 | **Telephony (M6)** | Real outbound calls add call-recording, caller-ID and telemarketing rules (for example TRAI regulations in India) | Out of scope until M6; include in the telephony evaluation |
+| 11 | **Telephony (M6)** | Real outbound calls add call-recording, caller-ID and telemarketing rules (for example TRAI regulations in India), and anyone can answer a phone | Built in: an allow-list of numbers (off only with `THREECX_ALLOW_ALL_NUMBERS=true`), calling hours, numbers masked in logs and the API, and on the phone the agent confirms the customer's identity before any invoice detail. To decide before calling real customers: consent and DND/registration rules, whether the agent must say it is automated at the start of the call (it currently only says so when asked), caller ID, and that the call is transcribed |
 
 ## 4. Sign-off before using real customer data
 

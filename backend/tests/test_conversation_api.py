@@ -673,3 +673,67 @@ def test_rejected_outcome_still_gets_a_follow_up(
         == "Sorry, that date has passed. Which date did you mean?"
     )
     assert fake_agent.connections[0].creates == 3
+
+
+def tool_outputs(fake_agent: FakeConnector) -> list[dict]:
+    return [
+        json.loads(item["output"])
+        for item in fake_agent.connections[0].items("function_call_output")
+    ]
+
+
+def test_paid_is_recorded_only_after_the_customer_confirms(
+    client, fake_agent: FakeConnector
+) -> None:
+    fake_agent.script = [
+        agent_says("Hello, this is about invoice INV-3."),
+        agent_calls_tool({"outcome": "reported_paid"}, call_id="c1"),
+        agent_says("Just to confirm, you have already paid this invoice?"),
+        agent_calls_tool({"outcome": "reported_paid"}, call_id="c2"),
+        agent_says("Thank you for confirming."),
+    ]
+    sid = start(client)
+    say(client, sid, None)
+
+    body = say(client, sid, "Yeah, it is.").json()
+    assert body["proposed_outcome"] is None  # a vague reply is not enough
+    assert tool_outputs(fake_agent)[0]["recorded"] is False
+    assert "confirm" in tool_outputs(fake_agent)[0]["error"]
+    assert body["agent_turn"]["text"].startswith("Just to confirm")
+
+    body = say(client, sid, "Yes, I paid it last week.").json()
+    assert tool_outputs(fake_agent)[1] == {"recorded": True}
+    assert body["proposed_outcome"]["outcome"] == "reported_paid"
+
+
+def test_paid_is_recorded_at_once_when_the_agent_already_confirmed(
+    client, fake_agent: FakeConnector
+) -> None:
+    fake_agent.script = [
+        agent_says("Hello, this is about invoice INV-3."),
+        agent_says("Just to confirm, you have already paid this invoice, right?"),
+        agent_calls_tool({"outcome": "reported_paid"}),
+        agent_says("Thank you."),
+    ]
+    sid = start(client)
+    say(client, sid, None)
+    say(client, sid, "I paid it.")
+    body = say(client, sid, "Yes, correct.").json()
+    assert tool_outputs(fake_agent) == [{"recorded": True}]
+    assert body["proposed_outcome"]["outcome"] == "reported_paid"
+
+
+def test_paid_stays_unrecorded_until_the_customer_answers(
+    client, fake_agent: FakeConnector
+) -> None:
+    fake_agent.script = [
+        agent_says("Hello, this is about invoice INV-3."),
+        agent_calls_tool({"outcome": "reported_paid"}, call_id="c1"),
+        agent_calls_tool({"outcome": "reported_paid"}, call_id="c2"),
+        agent_says("Just to confirm, you have already paid?"),
+    ]
+    sid = start(client)
+    say(client, sid, None)
+    body = say(client, sid, "Paid.").json()
+    assert [o["recorded"] for o in tool_outputs(fake_agent)] == [False, False]
+    assert body["proposed_outcome"] is None

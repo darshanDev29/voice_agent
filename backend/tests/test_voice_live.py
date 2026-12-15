@@ -343,6 +343,40 @@ def test_session_settings_limit_false_turns_and_reply_length() -> None:
     assert "max_response_output_tokens" not in uncapped
 
 
+def test_speech_recognizer_expects_short_answers() -> None:
+    transcription = SESSION["input_audio_transcription"]
+    assert transcription["model"] == "azure-speech"
+    assert transcription["language"] == "en-IN"
+    phrases = transcription["phrase_list"]
+    assert {"yes", "no", "already paid", "Acme"} <= set(phrases)
+    assert len(phrases) == len({p.lower() for p in phrases})  # no duplicates
+
+    # Other speech models take no phrase list.
+    other = build_model_session(
+        organization="Acme",
+        voice="alloy",
+        voice_type="openai",
+        transcription_model="gpt-4o-transcribe",
+        transcription_language="en-US",
+    )["input_audio_transcription"]
+    assert other == {"model": "gpt-4o-transcribe", "language": "en-US"}
+
+
+def test_transcription_settings_reach_the_session() -> None:
+    connector = build_connector(
+        _settings(
+            azure_ai_project_endpoint=ENDPOINT,
+            azure_ai_model="gpt-4.1-mini",
+            azure_ai_transcription_language="en-AU",
+            azure_ai_transcription_phrases="Exigotech, INV-9004 , ",
+        )
+    )
+    transcription = connector._session["input_audio_transcription"]
+    assert transcription["language"] == "en-AU"
+    assert {"Exigotech", "INV-9004"} <= set(transcription["phrase_list"])
+    assert "" not in transcription["phrase_list"]
+
+
 def test_outcome_tool_lets_the_agent_end_the_call() -> None:
     tool = SESSION["tools"][0]
     assert tool["parameters"]["properties"]["end_call"]["type"] == "boolean"

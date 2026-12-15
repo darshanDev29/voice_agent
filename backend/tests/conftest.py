@@ -107,6 +107,7 @@ def isolated_settings(**overrides: Any) -> Settings:
         "database_url": None,
         "database_organization_id": None,
         "content_safety_endpoint": None,
+        "threecx_base_url": None,  # never dial a real PBX from tests
         **overrides,
     }
     return Settings(_env_file=None, **values)

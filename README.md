@@ -1,7 +1,7 @@
 # Payment Follow-up Agent PoC
 
 Browser-based voice agent PoC for payment follow-ups, using a model deployed in Azure AI Foundry.
-See [plan.md](plan.md) for scope and milestones. Telephony is out of scope until M6.
+See [plan.md](plan.md) for scope and milestones. Real phone calls through 3CX are optional (M6, see [Phone calls (3CX)](#phone-calls-3cx-m6)).
 
 **Status: M5 implemented. M2–M5 need a live run against your Azure resources** (see [docs/DEMO.md](docs/DEMO.md)).
 - **M1:** JSON customer queue, dashboard, and sequential progression.
@@ -15,7 +15,7 @@ See [plan.md](plan.md) for scope and milestones. Telephony is out of scope until
   - readiness chips, a session timer and an in-app demo guide;
   - a [demo runbook](docs/DEMO.md) and a [privacy, consent and retention review](docs/PRIVACY_REVIEW.md).
 
-Telephony (M6) is deferred until the browser PoC is approved.
+- **M6 (optional):** real outbound phone calls through a **3CX** PBX. The same agent, prompt, guardrails and outcome flow as the browser; see [Phone calls (3CX)](#phone-calls-3cx-m6).
 
 ## Layout
 
@@ -478,6 +478,53 @@ WebSocket messages, server to browser:
 - `session_ended`, `agent_closed`, `error`.
 
 Browser to server: binary microphone audio and `{"type": "stop"}`.
+
+## Phone calls (3CX, M6)
+
+The agent can phone the customer through a 3CX PBX instead of talking through the browser. It is off until 3CX is configured.
+
+```text
+Customer phone ◄─► 3CX route point ◄─ Call Control API (8 kHz PCM16 audio streams) ─► FastAPI phone bridge ─► 24 kHz ─► voice agent
+```
+
+**What you need**
+- A 3CX PBX with an **Enterprise** licence (the Call Control API requires it) and an outbound rule that can reach your customers' numbers.
+- In the 3CX admin console: **Integrations > API > Add**. Tick **Call Control Access Enabled**. The **Client ID** becomes the route point DN the calls are made from; copy the **API key** (shown once).
+- In `.env`: `THREECX_BASE_URL`, `THREECX_CLIENT_ID`, `THREECX_CLIENT_SECRET`, and `THREECX_ALLOWED_NUMBERS` with your own test phone first (see `.env.example`).
+
+**Safety rules (checked before anything is dialled)**
+- Only numbers in `THREECX_ALLOWED_NUMBERS` are called, unless `THREECX_ALLOW_ALL_NUMBERS=true`.
+- Only inside `PHONE_CALL_HOURS` (default 09:00–19:00, `BUSINESS_TIMEZONE`).
+- One call at a time, for the current customer in the queue (same rule as the browser).
+- Phone numbers are masked (`***001`) in logs and API responses.
+- On the phone the agent first asks whether it is speaking with the customer, and says nothing about the invoice until they confirm (anyone can pick up a phone).
+
+**Start a call from the dashboard:** when 3CX is configured, the System Status shows **Phone calls: 3CX** and the agent session panel has a **Call by phone** button next to Start Agent. It phones the current customer; the panel shows *Ringing ***001…* then *Connected*, the transcript updates live (polled every second), and **Hang up** ends the call. When the call ends the dashboard shows the saved session and moves on to the next customer (an unanswered call keeps the same customer and says why). No browser microphone is used.
+
+**Or from the API** (signed in, like the other dashboard APIs):
+
+```bash
+curl -X POST http://localhost:8000/api/phone-calls -H "Content-Type: application/json" -d '{"expected_customer_id": "CUST-3001"}'
+# -> {"session_id": "...", "state": "dialing", "number": "***001", ...}
+curl http://localhost:8000/api/phone-calls/<session_id>          # state, end_reason and, during the call, the live transcript
+curl -X POST http://localhost:8000/api/phone-calls/<session_id>/hangup
+```
+
+| Status | Meaning |
+|---|---|
+| 201 | Dialling. |
+| 403 | A safety rule stopped the call (number not allowed, outside calling hours). Nothing was dialled. |
+| 409 | No customer in the queue, another session is active, or `expected_customer_id` is not the current customer. |
+| 502 | 3CX refused the call (the reason is included). The session is saved as failed. |
+| 503 | 3CX or the voice agent is not configured. |
+
+**How a call runs**
+1. A session is started with `channel: "phone"` (also stored in the `session_started` event), then 3CX dials the customer from the route point.
+2. Unanswered after `PHONE_RING_TIMEOUT_SECONDS`, rejected or busy: the call is hung up and the session is saved as **failed**, so the customer stays queued for another attempt.
+3. Answered: the customer's audio is converted 8 kHz → 24 kHz and streamed to the agent; the agent's audio is converted back and played at real-time pace. When the customer talks over the agent, its queued audio is dropped (barge-in).
+4. The call ends when the customer hangs up, when the agent has recorded an outcome that ends the call and finished its goodbye (`PHONE_HANGUP_GRACE_SECONDS`), when the call limit closes the agent, or on `/hangup`. The session is saved like a browser session: transcript, outcome, review flags and follow-up scheduling.
+
+**Not covered yet:** automatic dialling of the queue by the follow-up scheduler (each phone call is started by the operator), and inbound calls. The 3CX audio format (raw PCM16 8 kHz) follows 3CX's own call-control example; check it on your PBX with a first call to your own number.
 
 ## Agent behaviour and outcome validation
 
